@@ -24,12 +24,11 @@ type heldSocket struct {
 	inUse bool
 }
 
-// Listen is lc.Listen, but a hostname first resolves to one address, IPv4 when
-// it has one (as Go picks), listened on in that address's family alone: Go
-// would bind a name for a wildcard address in both families. A socket stays
-// bound once its listener closes, until ReleaseIdle: the next Listen on its
-// address takes it, so across a reload clients wait in its backlog instead of
-// being refused, and no other process can take the port meanwhile.
+// Listen is lc.Listen, but a hostname resolves first to one address, IPv4 when
+// it has one, listened on in its family alone: Go binds a name for a wildcard
+// in both. A closed listener's socket stays bound until ReleaseIdle, and the
+// next Listen on its address takes it, so across a reload clients wait in its
+// backlog rather than being refused, and no other process takes the port.
 func Listen(ctx context.Context, lc *net.ListenConfig, network, addr string) (net.Listener, error) {
 	network, addr, err := pinFamily(ctx, network, addr)
 	if err != nil {
