@@ -407,8 +407,8 @@ In place:
 - `make install` with `DESTDIR`, `PREFIX`, `SYSCONFDIR` and `SERVICE`, the
   manual, shell completion and the service files in `deploy/package/`
 - `make deb`, and `make arch` building the PKGBUILD from the working tree
-- recipes naming the 0.40.0 tag: `deploy/package/arch/PKGBUILD`, the AUR
-  package's, and a `sysutils/logwisp` port in `deploy/package/freebsd/`
+- recipes naming the release they build: `deploy/package/arch/PKGBUILD`, the
+  AUR package's, and a `sysutils/logwisp` port in `deploy/package/freebsd/`
 - `.github/workflows/package.yml`, on changes to them:
   - Arch container: `make arch`, installed over an edited configuration,
     reinstalled keeping it, removed

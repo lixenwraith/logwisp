@@ -13,8 +13,8 @@ they belong to.
 `github.com/lixenwraith/logwisp`.
 
 What remains is the maintainer's: it needs push rights, an identity or a
-release tag, and both recipes download the tagged source; they name 0.40.0,
-the first release.
+release tag, and both recipes download the tagged source of the version they
+name (`pkgver`, `DISTVERSION`), which the commit tagged sets to its own.
 
 1. Tag the release on the merged main commit, `vX.Y.Z`:
    ```
