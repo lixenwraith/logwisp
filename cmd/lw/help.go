@@ -78,9 +78,6 @@ key alone means true:
       --logging.file.retention_hours=H
                                 Delete lw's files there older than H hours
                                 (default: 168; 0 keeps them)
-      --logging.console.target=TARGET
-                                Accepted without effect: --logging.output
-                                chooses the console
 
 Pipelines (they replace the configuration file's pipelines):
   -p, --preset NAME[:KEY=VALUE,...]

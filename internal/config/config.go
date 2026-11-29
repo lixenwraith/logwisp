@@ -33,9 +33,6 @@ type LogConfig struct {
 
 	// File output settings (when Output includes "file" or "all")
 	File *LogFileConfig `toml:"file"`
-
-	// Accepted for older files: logging.output chooses the console
-	Console *LogConsoleConfig `toml:"console"`
 }
 
 type LogFileConfig struct {
@@ -44,12 +41,6 @@ type LogFileConfig struct {
 	MaxSizeMB      int64   `toml:"max_size_mb" help:"size at which a file rotates"`
 	MaxTotalSizeMB int64   `toml:"max_total_size_mb" help:"size of all lw's files there, beyond which the oldest go"`
 	RetentionHours float64 `toml:"retention_hours" help:"hours a file is kept; 0 keeps them"`
-}
-
-// LogConsoleConfig is logging.console, whose target has no effect:
-// logging.output chooses the console stream
-type LogConsoleConfig struct {
-	Target string `toml:"target" lw:"enum=stdout|stderr|split" help:"accepted without effect: logging.output chooses the console"`
 }
 
 // --- Pipeline ---

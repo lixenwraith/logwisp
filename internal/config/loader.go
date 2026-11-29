@@ -211,9 +211,6 @@ func defaults() *Config {
 				MaxTotalSizeMB: 1000,
 				RetentionHours: 168, // 7 days
 			},
-			Console: &LogConsoleConfig{
-				Target: "stderr",
-			},
 		},
 		Pipelines: []PipelineConfig{pipeDefault("pipe")},
 	}

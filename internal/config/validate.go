@@ -36,9 +36,6 @@ func ValidateConfig(cfg *Config) error {
 	writers := map[string]string{}
 	if l := cfg.Logging; l != nil {
 		errs = append(errs, checkTags(reflect.ValueOf(l).Elem(), "logging."))
-		if l.Console != nil {
-			errs = append(errs, checkTags(reflect.ValueOf(l.Console).Elem(), "logging.console."))
-		}
 		if l.File != nil {
 			errs = append(errs, checkTags(reflect.ValueOf(l.File).Elem(), "logging.file."))
 		}

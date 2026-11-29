@@ -49,10 +49,6 @@
 # max_total_size_mb = 1000              # past it lw's oldest files there are deleted
 # retention_hours = 168.0               # lw's files there older than this are deleted; 0 keeps them
 
-## Validated but NOT applied: the console destination comes from `output` above.
-# [logging.console]
-# target = "stderr"                     # stdout|stderr|split
-
 ###############################################################################
 ### Pipelines: plugin_sources -> flow -> plugin_sinks
 ### A pipeline has a unique name, one source and one sink at least. The blocks

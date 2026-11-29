@@ -106,9 +106,7 @@ files `0640`, and lw does not start when every user can write `directory` or `NA
 a regular file. The file is synced to disk once a second at most, and only
 after a write.
 `retention_hours = 0` keeps files. The `stdout`, `split` and `all` modes mix
-the log into a console sink's stdout. `[logging.console].target` is validated
-(`stdout`, `stderr`, `split`) but not applied: `logging.output` chooses the
-console.
+the log into a console sink's stdout.
 
 ## Pipeline Configuration
 
@@ -228,7 +226,7 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
 - Pipeline flags and variables come first, alone: their syntax and keys
   (`--rate-limit: unknown key "polcy"`).
 - Settings: the `color` enum and the `logging` ones (`output`, `level`,
-  `format`, `sanitization`, `console.target`).
+  `format`, `sanitization`).
 - Pipelines: at least one; names set and unique; a source and a sink each;
   ids unique among a pipeline's sources and among its sinks; one `console`
   source in the whole configuration.

@@ -121,9 +121,6 @@ The last `-c` wins; a missing or empty path is an error.
   default `100` and `1000`
 - `--logging.file.retention_hours`: a float, default `168`; `0` keeps files
 
-`--logging.console.target` (`stdout`, `stderr` or `split`) is accepted but
-has no effect; the console destination is derived from `--logging.output`.
-
 ### Pipelines
 
 Pipeline flags define whole pipelines. They replace the configuration file's
