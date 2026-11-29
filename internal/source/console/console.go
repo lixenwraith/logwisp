@@ -102,11 +102,11 @@ type ConsoleSource struct {
 	stopOnce sync.Once
 	begun    atomic.Bool // taken by Start, whose readLoop closes the subscribers, or by a Stop before it
 
-	// Statistics
-	totalEntries  atomic.Uint64
-	startTime     time.Time
-	lastEntryTime core.AtomicTime
-	ended         atomic.Bool // standard input reached its end
+	totalEntries   atomic.Uint64
+	droppedEntries atomic.Uint64 // read, then cut off by Stop while the pipeline was full
+	startTime      time.Time
+	lastEntryTime  core.AtomicTime
+	ended          atomic.Bool // standard input reached its end
 }
 
 // NewConsoleSourcePlugin creates a console source through plugin factory
@@ -202,12 +202,13 @@ func (s *ConsoleSource) GetStats() source.SourceStats {
 	lastEntry := s.lastEntryTime.Load()
 
 	return source.SourceStats{
-		ID:            s.id,
-		Type:          "console",
-		TotalEntries:  s.totalEntries.Load(),
-		StartTime:     s.startTime,
-		LastEntryTime: lastEntry,
-		Details:       map[string]any{"ended": s.ended.Load()},
+		ID:             s.id,
+		Type:           "console",
+		TotalEntries:   s.totalEntries.Load(),
+		DroppedEntries: s.droppedEntries.Load(),
+		StartTime:      s.startTime,
+		LastEntryTime:  lastEntry,
+		Details:        map[string]any{"ended": s.ended.Load()},
 	}
 }
 
@@ -270,6 +271,7 @@ func (s *ConsoleSource) publish(entry core.LogEntry) bool {
 		select {
 		case ch <- entry:
 		case <-s.done:
+			s.droppedEntries.Add(1)
 			return false
 		}
 	}

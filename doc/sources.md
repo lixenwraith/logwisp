@@ -11,7 +11,8 @@ channel drops the entry and counts it in `dropped_entries`. That channel holds
 hold back instead: `console` and `file` read later, `tcp_chain` stops reading
 a link, so TCP stalls the sink, which holds its line, and `http_chain`
 refuses a batch it has no room for with a `503` the sink retries. A full
-pipeline loses no entry at them; the edge counts what it cannot hold.
+pipeline loses no entry at them; the edge counts what it cannot hold, and an
+entry a stop cuts off while it waits counts in `dropped_entries`.
 
 ---
 
