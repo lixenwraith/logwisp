@@ -239,7 +239,7 @@
 # buffer_size = 1000
 # max_connections = 0                   # 0 = unlimited
 # read_timeout_ms = 300000              # Idle deadline; 0 = none
-# hello_timeout_ms = 10000              # Protocol preamble deadline
+# hello_timeout_ms = 10000              # Hello deadline; under scram, the whole login
 # trust_node = true                     # false: label entries by remote address
 # [pipelines.plugin_sources.config.tls]
 # enabled = false

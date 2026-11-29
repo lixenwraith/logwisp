@@ -281,7 +281,8 @@ Options, each as type and default:
 - `read_timeout_ms` (int, `300000`): time a connection may pass with nothing
   arriving, 5 minutes; `0` = none. An edge idle that long is disconnected and
   reconnects with its next entry.
-- `hello_timeout_ms` (int, `10000`): deadline for the hello preamble.
+- `hello_timeout_ms` (int, `10000`): deadline for the hello preamble, and
+  under `scram` for the whole login.
 - `trust_node` (bool, `true`): `false` overrides the sender's node label with
   its remote address. `auth.node_binding` `assert` or `force` takes over the
   connection label, and `force` the per-entry labels too

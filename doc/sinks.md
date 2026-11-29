@@ -257,7 +257,7 @@ Options, each as type and default:
   `Authorization: Bearer <token>`; a missing, invalid or expired token gets
   `401` with `WWW-Authenticate`, a certificate that does not match the token's
   user `403`. A stream is checked when it connects and outlives its token; a
-  reload ends it. `/auth` and every path under it are reserved.
+  rebuild ends it. `/auth` and every path under it are reserved.
 - With `auth.trusted_proxies` (proxy mode) the sink sits behind a site's
   TLS-terminating reverse proxy: only the proxies may connect, browsers log in
   through `/auth/login` or the site's own copy of `/auth/scram.js`, and stream

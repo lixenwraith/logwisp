@@ -454,7 +454,7 @@ client certificates are unchanged.
 ## Startup Warnings
 
 Some settings work but are usually mistakes. Each plugin reports them at WARN
-when it is constructed, so startup and every reload repeat them:
+when it is constructed, so startup and every rebuild repeat them:
 
 - a certificate in `cert_file`, `ca_file`, `client_ca_file` or
   `issuer_cert_file` that has expired, is not yet valid, or expires within 30
@@ -499,7 +499,7 @@ Each listener logs the peers it refuses through one throttle:
 
 A listener needs no certificate files. With `self_signed = true`, or with
 `issuer_cert_file` and `issuer_key_file`, it makes an ECDSA P-256 key once per
-process and, at startup and every reload, a certificate for it valid 397 days
+process and, at startup and every rebuild, a certificate for it valid 397 days
 (never past the issuer), for `hosts`, its `host` (unless a wildcard),
 `os.Hostname()`, `localhost`, `127.0.0.1` and `::1`. Every such listener of
 one process shares that key, self-signed or issued, so one pin matches them
@@ -726,7 +726,7 @@ alone swaps them in place, and a rejected reload keeps the running service,
 both with their tokens). A
 missing, invalid or expired token gets `401` with `WWW-Authenticate: Bearer
 realm="logwisp"`. An SSE stream is checked when it connects and then outlives
-its token; a reload ends it. TCP has no tokens: each connection runs its own
+its token; a rebuild ends it. TCP has no tokens: each connection runs its own
 exchange.
 
 ### Throttling
@@ -789,7 +789,7 @@ different users.
 
 `username` and `password_file` on a listener replace `credentials_file`: one
 user whose verifier is derived in memory when the plugin is built (one
-Argon2id at startup and each reload, never per login), with a decoy key drawn
+Argon2id at startup and each rebuild, never per login), with a decoy key drawn
 once per process. Nothing is written. It suits a temporary pipe or a single
 edge. `password_file` is read by what it names, on either side:
 
