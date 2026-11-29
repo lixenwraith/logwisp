@@ -3,7 +3,6 @@ package flow
 import (
 	"context"
 	"encoding/json"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -15,7 +14,6 @@ import (
 	"github.com/lixenwraith/log/formatter"
 )
 
-// HeartbeatGenerator produces periodic heartbeat events
 type HeartbeatGenerator struct {
 	config    *config.HeartbeatConfig
 	formatter format.Formatter // Use flow's formatter
@@ -24,7 +22,6 @@ type HeartbeatGenerator struct {
 	lastBeat  core.AtomicTime
 }
 
-// NewHeartbeatGenerator creates a new heartbeat generator
 func NewHeartbeatGenerator(cfg *config.HeartbeatConfig, formatter format.Formatter, logger *log.Logger) (*HeartbeatGenerator, error) {
 	if cfg == nil || !cfg.Enabled {
 		return nil, nil
@@ -42,7 +39,6 @@ func NewHeartbeatGenerator(cfg *config.HeartbeatConfig, formatter format.Formatt
 	return hg, nil
 }
 
-// Start begins generating heartbeat events
 func (hg *HeartbeatGenerator) Start(ctx context.Context) <-chan core.TransportEvent {
 	ch := make(chan core.TransportEvent)
 
@@ -72,9 +68,7 @@ func (hg *HeartbeatGenerator) Start(ctx context.Context) <-chan core.TransportEv
 	return ch
 }
 
-// generateHeartbeat creates a heartbeat transport event
 func (hg *HeartbeatGenerator) generateHeartbeat(t time.Time) core.TransportEvent {
-	// Create heartbeat as LogEntry for consistent formatting
 	entry := core.LogEntry{
 		Time:    t,
 		Source:  "heartbeat",
@@ -99,33 +93,20 @@ func (hg *HeartbeatGenerator) generateHeartbeat(t time.Time) core.TransportEvent
 	var payload []byte
 	var err error
 
-	// Unreachable: heartbeat.format's enum (txt, json, raw) refuses "comment"
-	if hg.config.Format == "comment" {
-		if hg.config.IncludeStats {
-			beatNum := hg.beatCount.Load()
-			payload = []byte(": heartbeat " + t.Format(time.RFC3339) +
-				" [#" + strconv.FormatUint(beatNum, 10) + "]\n")
-		} else {
-			payload = []byte(": heartbeat " + t.Format(time.RFC3339) + "\n")
+	if adapter, ok := hg.formatter.(*format.FormatterAdapter); ok {
+		// The formatter shows a timestamp unless told otherwise
+		customFlags := formatter.FlagDefault
+		if !hg.config.IncludeTimestamp {
+			customFlags = formatter.FlagShowLevel | formatter.FlagNoTimestamp
 		}
+		payload, err = adapter.FormatWithFlags(entry, customFlags)
 	} else {
-		// Use flow's formatter for consistent formatting
-		if adapter, ok := hg.formatter.(*format.FormatterAdapter); ok {
-			// The formatter shows a timestamp unless told otherwise
-			customFlags := formatter.FlagDefault
-			if !hg.config.IncludeTimestamp {
-				customFlags = formatter.FlagShowLevel | formatter.FlagNoTimestamp
-			}
-			payload, err = adapter.FormatWithFlags(entry, customFlags)
-		} else {
-			payload, err = hg.formatter.Format(entry)
-		}
-
-		if err != nil {
-			hg.logger.Error("msg", "Failed to format heartbeat",
-				"error", err)
-			payload = []byte("heartbeat: " + t.Format(time.RFC3339) + "\n")
-		}
+		payload, err = hg.formatter.Format(entry)
+	}
+	if err != nil {
+		hg.logger.Error("msg", "Failed to format heartbeat",
+			"error", err)
+		payload = []byte("heartbeat: " + t.Format(time.RFC3339) + "\n")
 	}
 
 	return core.TransportEvent{
@@ -135,7 +116,6 @@ func (hg *HeartbeatGenerator) generateHeartbeat(t time.Time) core.TransportEvent
 	}
 }
 
-// IntervalMS returns the heartbeat interval in milliseconds
 func (hg *HeartbeatGenerator) IntervalMS() int64 {
 	return hg.config.IntervalMS
 }
