@@ -89,7 +89,8 @@ retention_hours   = 168.0
   standard error.
 
 `logging.file` takes the file sink's rules: `max_total_size_mb` is at least
-`max_size_mb`, and `lw --check` reports a name or a size its writer refuses.
+`max_size_mb`, no size or `retention_hours` is negative, and `lw --check`
+reports a name or a size its writer refuses.
 What that writer fails at while lw runs, a rotation or a full disk, goes to
 standard error, the first in a minute.
 

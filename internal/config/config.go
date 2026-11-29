@@ -28,7 +28,7 @@ type Config struct {
 type LogConfig struct {
 	Output       string `toml:"output" lw:"enum=file|stdout|stderr|split|all|none" help:"where lw's own log goes; split: warn and error to stderr"`
 	Level        string `toml:"level" lw:"enum=debug|info|warn|error" help:"lowest level logged; without a file, warn"`
-	Format       string `toml:"format" lw:"enum=raw|txt|json,zero=the log default" help:"format of lw's own log"`
+	Format       string `toml:"format" lw:"enum=raw|txt|json,zero=txt" help:"format of lw's own log"`
 	Sanitization string `toml:"sanitization" lw:"enum=raw|json|txt|shell,zero=json" help:"how lw's own log escapes control characters"`
 
 	// File output settings (when Output includes "file" or "all")
@@ -38,9 +38,9 @@ type LogConfig struct {
 type LogFileConfig struct {
 	Directory      string  `toml:"directory" lw:"hint=dir" help:"where file and all write; the limits below delete only lw's files in it"`
 	Name           string  `toml:"name" help:"base name of the files"`
-	MaxSizeMB      int64   `toml:"max_size_mb" help:"size at which a file rotates"`
-	MaxTotalSizeMB int64   `toml:"max_total_size_mb" help:"size of all lw's files there, beyond which the oldest go"`
-	RetentionHours float64 `toml:"retention_hours" help:"hours a file is kept; 0 keeps them"`
+	MaxSizeMB      int64   `toml:"max_size_mb" lw:"min=0" help:"size at which a file rotates; 0, no limit"`
+	MaxTotalSizeMB int64   `toml:"max_total_size_mb" lw:"min=0" help:"size of all lw's files there, beyond which the oldest go; 0, no limit"`
+	RetentionHours float64 `toml:"retention_hours" lw:"min=0" help:"hours a file is kept; 0 keeps them"`
 }
 
 // --- Pipeline ---
@@ -81,7 +81,7 @@ type HeartbeatConfig struct {
 // FormatConfig is how a pipeline writes its entries
 type FormatConfig struct {
 	Type            string `toml:"type,omitempty" default:"raw" lw:"enum=raw|txt|json" help:"raw writes each message as it came, txt a line with time and level, json one object an entry"`
-	Flags           int64  `toml:"flags,omitempty" lw:"zero=by type" help:"for experts, a sum of bits over the type's choice: 1 writes messages verbatim, 16 drops the time, 32 the level"`
+	Flags           int64  `toml:"flags,omitempty" lw:"min=0,max=63,zero=by type" help:"for experts, a sum of bits over the type's choice: 1 writes messages verbatim, 16 drops the time, 32 the level"`
 	TimestampFormat string `toml:"timestamp_format,omitempty" lw:"zero=RFC 3339 with nanoseconds" help:"timestamp layout: the reference time 2006-01-02 15:04:05 written as timestamps should look, such as 02 Jan 15:04"`
 	SanitizerPolicy string `toml:"sanitizer_policy,omitempty" lw:"enum=raw|json|txt|shell,zero=by type" help:"how control characters are escaped"`
 }

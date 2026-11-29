@@ -28,7 +28,8 @@ Each as type and default:
 - `type` (string, `raw`): `raw`, `txt`, or `json`.
 - `sanitizer_policy` (string, derived from `type`): `raw`, `txt`, `json`, or
   `shell`.
-- `flags` (int64, `0`): bitmask override; `0` selects a per-type default.
+- `flags` (int64, `0`): bitmask override, 0 to 63; `0` selects a per-type
+  default.
 - `timestamp_format` (string, `time.RFC3339Nano`): Go reference layout, e.g.
   `"2006-01-02T15:04:05Z07:00"`.
 
@@ -107,8 +108,9 @@ from LogWisp's configuration.
 
 ## Flags
 
-`flags` is a bitmask passed to the underlying formatter. Leave it at `0` unless
-you need to override the defaults.
+`flags` is a bitmask of the bits below, passed to the underlying formatter;
+any other bit is refused. Leave it at `0` unless you need to override the
+defaults.
 
 - `1` Raw: bypass formatting and sanitization entirely.
 - `2` ShowTimestamp: emit the timestamp.

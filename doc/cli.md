@@ -118,8 +118,9 @@ The last `-c` wins; a missing or empty path is an error.
   ([Application Logging](configuration.md#application-logging))
 - `--logging.file.name`: a string, default `logwisp`
 - `--logging.file.max_size_mb`, `--logging.file.max_total_size_mb`: integers,
-  default `100` and `1000`
+  default `100` and `1000`; `0` sets no limit
 - `--logging.file.retention_hours`: a float, default `168`; `0` keeps files
+- none of the three takes a negative value
 
 ### Pipelines
 
