@@ -11,7 +11,8 @@
   script(1) and setsid(1) (`preset-test.sh`'s terminal checks), node with
   playwright and the Chromium builds `playwright install chromium` fetches
   (browser checks), an IPv6 loopback (`ipv6-test.sh`), docker as root with the
-  `logwisp:dev` image (`deploy-test.sh`'s container run)
+  `logwisp:dev` image (`deploy-test.sh`'s container run), nginx with its
+  `stream` module (`acl-test.sh`'s nginx check)
 
 ## Building from Source
 
@@ -79,7 +80,7 @@ checkout.
 first, or in one command: `make release install`. It honours `DESTDIR`,
 `PREFIX`, `SYSCONFDIR`, `BINDIR` (default `$PREFIX/bin`, the path the systemd
 unit and the rc.d script run `lw` from), `MANDIR`, `DOCDIR` and `LICENSEDIR`
-(under `$PREFIX/share` by default) and `SERVICE`; `make help` prints
+(under `$PREFIX/share` by default) and `SERVICE`; `make help` prints `GO`,
 `PREFIX`, `SYSCONFDIR`, `DESTDIR`, `SERVICE` and `INSTALL_OS` as they are in
 effect:
 
@@ -142,9 +143,9 @@ sudo systemctl enable --now logwisp
 ```
 
 The unit is hardened: no capabilities, a read-only view of the system with
-only its two directories writable, `/home` hidden, and IPv4, IPv6 and Unix
-sockets only. Widen it with a drop-in (`systemctl edit logwisp`) rather than
-editing the unit:
+only its two directories writable, `/home` hidden, and IPv4, IPv6, Unix and
+netlink sockets only (netlink resolves an IPv6 zone such as `%eth0`). Widen
+it with a drop-in (`systemctl edit logwisp`) rather than editing the unit:
 
 - A `file` sink or `logging.file` elsewhere: `ReadWritePaths=/srv/logs`
 - A `file` source under `/home`: `ProtectHome=read-only`
@@ -173,9 +174,10 @@ cannot write: `rc.subr` runs a word of a pidfile as a command, as root. An
 the next `start`. `daemon(8)` restarts `lw` 5 s after it exits, as the systemd
 unit does after a failure, and after a clean exit too: a configuration whose
 input ends, such as a console source, restarts every 5 s. `service logwisp
-status` reports `lw`, which `daemon(8)` outlives. The port in `deploy/package/freebsd/` places the
-configuration the ports way, to the same effect: `@sample` installs
-`logwisp.toml.sample` and copies it to `logwisp.toml` when none exists.
+status` reports `lw`, which `daemon(8)` outlives. The port in
+`deploy/package/freebsd/` places the configuration the ports way, to the same
+effect: `@sample` installs `logwisp.toml.sample` and copies it to
+`logwisp.toml` when none exists.
 
 ```bash
 sudo pw useradd logwisp -d /nonexistent -s /usr/sbin/nologin -c "LogWisp log transport"
@@ -415,8 +417,8 @@ In place:
   - Ubuntu, as a user without root: `make release install` into the home
     twice, without a service, then `lw config init` writing the file `lw`
     reads, once; an explicit `PREFIX` it cannot write fails
-  - FreeBSD: BSD make building, installing twice keeping an edited
-    configuration, and running the rc.d service
+  - FreeBSD: BSD make building, `lw --tui` on a pseudo-terminal, installing
+    twice keeping an edited configuration, and running the rc.d service
   - `make image image-check`
 
 Still missing: the release tag, which both recipes download; publishing the

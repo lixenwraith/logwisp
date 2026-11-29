@@ -63,7 +63,7 @@ the first release.
      number below 1000 that is free in both `/usr/ports/UIDs` and
      `/usr/ports/GIDs`, and add to the same patch:
      ```
-     UIDs: logwisp:*:NNN:NNN::0:0:LogWisp daemon:/nonexistent:/usr/sbin/nologin
+     UIDs: logwisp:*:NNN:NNN::0:0:LogWisp log transport:/nonexistent:/usr/sbin/nologin
      GIDs: logwisp:*:NNN:
      ```
    - `portlint -AC`, `poudriere testport` on 14.x and 15.x jails, then a

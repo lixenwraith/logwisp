@@ -25,8 +25,9 @@ A supervisor's stdin is `/dev/null` (systemd's default, `docker run` without
 `-i`), where a console source ends at once. So a service defines its
 pipelines: a file without `[[pipelines]]` runs the built-in stdin-to-stdout
 pipeline and exits 0 at once, which `Restart=on-failure` does not restart and
-rc.d restarts every 5 s, and a container configured through variables needs a `LOGWISP_SOURCE`, or a
-`LOGWISP_PRESET` with a source of its own (`aggregator`, or one given a `path`).
+rc.d restarts every 5 s, and a container configured through variables needs a
+`LOGWISP_SOURCE`, or a `LOGWISP_PRESET` with a source of its own
+(`aggregator`, or one given a `path`).
 
 **systemd**
 
@@ -152,6 +153,7 @@ curl -s http://127.0.0.1:8080/status | jq .
     "host": "0.0.0.0",
     "max_connections": 32,
     "port": 8080,
+    "replay_lines": 0,
     "tls": false,
     "type": "http",
     "uptime_seconds": 8130,
@@ -277,8 +279,8 @@ Enforcing `max_entry_size_bytes` needs a rate above 0 and `policy = "drop"`
 ### Formatting
 
 `raw` is the cheapest and skips sanitization; `json` costs the most. The
-formatter serializes on a mutex, so it is the one shared bottleneck in a
-pipeline — splitting work across pipelines parallelizes it.
+formatter keeps no state between entries: each source's entries go through
+the flow on that source's own goroutine, so sources format in parallel.
 
 ### Chain batching
 
@@ -309,9 +311,9 @@ lw with `SIGPIPE`.
 
 - A watcher seeks to end-of-file when its file is first found, at start or by
   a later scan, so a new file's lines written before that scan are not read.
-  Positions are in memory, so a restart or a reload re-seeks to end, and
-  anything written meanwhile is lost. `from = "start"` reads each file whole
-  instead, and replays it on every restart and reload.
+  Positions are in memory, so a restart, or a reload that rebuilds, re-seeks
+  to end, and anything written meanwhile is lost. `from = "start"` reads each
+  file whole instead, and replays it on every restart and rebuild.
 - `pattern` is a filename glob with `*` and `?` only, and matching is not
   recursive.
 - `check_interval_ms` governs how quickly a *new file* is noticed; tailing an
