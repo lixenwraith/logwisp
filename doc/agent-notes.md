@@ -25,3 +25,10 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   its body whole.
 - A pipeline's exit status is its last command's: `go build ./... | tail`
   succeeds on a failed build. Gate on the build itself.
+- A comments-only change is checked by printing each changed Go file with its
+  comments dropped (`go/parser` mode 0, then `go/printer`) beside HEAD's: the
+  same output means only comments changed. A tag's `help:` is code to that
+  check, and shows in `lw --schema`, the TUI and the website.
+- What a plugin's construction brings goes with a rebuild, not every reload:
+  a new token key, ended streams and connections, files read again per `from`,
+  startup warnings. A watched edit of flows alone swaps them and keeps it all.
