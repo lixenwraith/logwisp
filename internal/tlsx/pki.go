@@ -28,8 +28,8 @@ import (
 )
 
 // Certificates are ECDSA P-256, for lw tls and for listeners without files.
-// A CA signs leaves only; a leaf lasts at most 397 days, the longest browsers
-// accept, and never past its issuer.
+// A CA signs leaves only; a leaf lasts 397 days, the longest browsers accept,
+// unless lw tls cert --days says otherwise, and never past its issuer.
 const (
 	CAValidity   = 10 * 365 * 24 * time.Hour
 	LeafValidity = 397 * 24 * time.Hour

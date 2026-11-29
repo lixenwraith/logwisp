@@ -20,7 +20,6 @@ import (
 	"github.com/lixenwraith/log"
 )
 
-// Service manages a collection of log processing pipelines
 type Service struct {
 	pipelines    map[string]*pipeline.Pipeline
 	mu           sync.RWMutex

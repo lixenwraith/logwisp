@@ -24,7 +24,6 @@ import (
 	"github.com/lixenwraith/log"
 )
 
-// Pipeline manages the flow of data from sources, through filters, to sinks
 type Pipeline struct {
 	Config *config.PipelineConfig
 

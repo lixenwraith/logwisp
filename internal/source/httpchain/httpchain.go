@@ -89,7 +89,6 @@ type HTTPChainSource struct {
 	lastEntryTime    core.AtomicTime
 }
 
-// NewHTTPChainSourcePlugin creates an http_chain source through plugin factory
 func NewHTTPChainSourcePlugin(
 	id string,
 	configMap map[string]any,
@@ -152,7 +151,6 @@ func NewHTTPChainSourcePlugin(
 	return s, nil
 }
 
-// Capabilities returns supported capabilities
 func (s *HTTPChainSource) Capabilities() []core.Capability {
 	caps := []core.Capability{core.CapSessionAware, core.CapMultiSession}
 	if s.tlsConfig != nil {
@@ -164,7 +162,6 @@ func (s *HTTPChainSource) Capabilities() []core.Capability {
 	return caps
 }
 
-// Subscribe returns a channel for receiving log entries
 func (s *HTTPChainSource) Subscribe() <-chan core.LogEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -254,7 +251,6 @@ func (s *HTTPChainSource) Stop() {
 		"instance_id", s.id)
 }
 
-// GetStats returns the source's statistics
 func (s *HTTPChainSource) GetStats() source.SourceStats {
 	lastEntry := s.lastEntryTime.Load()
 
@@ -437,7 +433,7 @@ func (s *HTTPChainSource) handleAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 // sessionFor returns the cached session for a remote+identity, recreating
-// after idle expiry. Two peers sharing an address never share a session; the
+// after idle expiry: two identities sharing an address never share one. The
 // node label, the sender's to choose, is not in the key, so spinning it makes
 // no sessions: the session shows its first, each entry keeps its own. Past
 // maxSessions a new sender gets none, "": its batches are ingested without.
