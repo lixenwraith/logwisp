@@ -304,6 +304,9 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	if r.Header.Get(chain.HeaderProtocol) != strconv.Itoa(chain.ProtocolVersion) {
 		s.rejectedRequests.Add(1)
+		s.refusals.Refused("Rejected chain request", func() []any {
+			return []any{"remote_addr", r.RemoteAddr, "error", "unsupported protocol version"}
+		})
 		http.Error(w, "unsupported protocol version", http.StatusBadRequest)
 		return
 	}
@@ -315,6 +318,7 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 	declaredNode := r.Header.Get(chain.HeaderNode)
 	if err := chain.CheckNode(declaredNode); err != nil {
 		s.rejectedRequests.Add(1)
+		s.refusals.Refused("Rejected chain request", func() []any { return []any{"remote_addr", r.RemoteAddr, "error", err} })
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

@@ -491,9 +491,8 @@ Each listener logs the peers it refuses through one throttle:
 - The counters keep most: `acl_denied`, `acl_limited`, `auth_rejected`,
   `rejected_conns`, `rejected_requests`, and `tls_handshake_errors` on the
   `tcp` sink and `tcp_chain` source. An HTTP listener's failed handshake is
-  logged, not counted; a bad `tcp_chain` hello is counted only under `scram`;
-  an `http_chain` request refused for its protocol or node header is
-  counted, not logged.
+  logged, not counted, and a bad `tcp_chain` hello is counted only under
+  `scram`.
 
 ## Certificates made at startup
 
