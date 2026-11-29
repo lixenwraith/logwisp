@@ -114,21 +114,22 @@ func TestQuietStreamRefreshesItsSession(t *testing.T) {
 	}
 }
 
-// HEAD on the stream path is refused rather than served from the GET pattern:
-// its body writes are discarded, so the client it would register never reads.
-func TestHeadOnStreamPathIsRefused(t *testing.T) {
+// The stream path serves GET alone. HEAD is refused rather than served from
+// the GET pattern: its body writes are discarded, so the client it would
+// register never reads. Every refusal's Allow names GET.
+func TestTheStreamPathServesGETAlone(t *testing.T) {
 	httpSink, manager := newTestHTTPSink(t, nil)
 	client, baseURL := serveTestHTTPSink(t, httpSink)
-	resp, err := client.Head(baseURL + "/stream")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("HEAD /stream = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
-	}
-	if got := resp.Header.Get("Allow"); got != http.MethodGet {
-		t.Errorf("Allow = %q, want %q", got, http.MethodGet)
+	for _, method := range []string{http.MethodHead, http.MethodPost} {
+		req, _ := http.NewRequest(method, baseURL+"/stream", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != http.MethodGet {
+			t.Errorf("%s /stream = %d, Allow %q", method, resp.StatusCode, resp.Header.Get("Allow"))
+		}
 	}
 	if n := manager.GetSessionCount(); n != 0 {
 		t.Errorf("sessions after HEAD = %d, want 0", n)
