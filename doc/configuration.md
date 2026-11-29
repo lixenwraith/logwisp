@@ -93,15 +93,16 @@ retention_hours   = 168.0
 What that writer fails at while lw runs, a rotation or a full disk, goes to
 standard error, the first in a minute.
 
-`sanitization = "json"`, the default, escapes in either format the control
-characters a peer puts in an address, a name or an error; `raw` writes them as
-they came.
+`sanitization = "json"`, the default, escapes in every format the control
+characters a peer puts in an address, a name or an error. `txt` and `json`
+escape what they quote under any policy, so `raw` writes them as they came
+only in the `raw` format.
 
 `[logging.file]` applies only to the `file` and `all` modes. Its limits, and a
 floor of 10 MB free on the disk that no key changes, delete only lw's own
 files in `directory`, `NAME.log` and its rotations, so it can be shared. As
-for a [file sink](sinks.md#file), what lw creates of the path is `0750`, and
-lw does not start when every user can write `directory` or `NAME.log` is not
+for a [file sink](sinks.md#file), what lw creates of the path is `0750`, its
+files `0640`, and lw does not start when every user can write `directory` or `NAME.log` is not
 a regular file. The file is synced to disk once a second at most, and only
 after a write.
 `retention_hours = 0` keeps files. The `stdout`, `split` and `all` modes mix

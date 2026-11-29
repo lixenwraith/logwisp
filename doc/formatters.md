@@ -64,8 +64,9 @@ and fields, so `raw` writes `<msg> <fields>` rather than the original object.
 Human-readable lines, `<time> <level> <source> <message>`, any fields after
 the message. The message and the fields are each double-quoted when empty or
 holding whitespace, a non-printable character, a quote, or a shell or `=`
-character (`$`, `;`, `<`, `*`, ...), with `"` and `\` backslash-escaped
-inside; the time and source never are:
+character (`$`, `;`, `<`, `*`, ...), and escaped inside as a JSON string is
+(`\"`, `\\`, `\t`, `\u001b`); the time and source are escaped alike, never
+quoted. Under any policy a txt line holds no control character:
 
 ```
 2026-01-02T15:04:05.123Z ERROR edge-01/app.log "connection refused"
@@ -140,7 +141,7 @@ Each policy, then what to use it with:
   (`<b>` becomes `<3c>b>`).
   - File and console sinks.
 - `json`: writes control characters as JSON escapes (`\t`, `\u001b`) into
-  the text, which `type = "json"` quotes again: a reader that decodes the
+  the text, which `txt` and `json` quote again: a reader that decodes the
   record gets the escape, never the character.
   - `type = "json"`.
 - `shell`: strips shell metacharacters, whitespace, and control characters.
@@ -148,8 +149,8 @@ Each policy, then what to use it with:
 
 Every policy but `raw` replaces invalid UTF-8 with U+FFFD. `type = "json"` is
 valid JSON under any policy, since its own quoting escapes control characters
-and replaces invalid UTF-8; with policy `raw` the decoded message keeps its
-control characters. With `type = "raw"` and `flags = 0` no policy applies (`1`
+and replaces invalid UTF-8, as `txt`'s does; with policy `raw` the decoded
+message keeps its control characters. With `type = "raw"` and `flags = 0` no policy applies (`1`
 bypasses it). When `sanitizer_policy` is omitted, it is the policy of the same
 name as `type`, so the safe pairing is the default.
 

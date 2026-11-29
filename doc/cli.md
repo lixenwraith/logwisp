@@ -111,7 +111,8 @@ The last `-c` wins; a missing or empty path is an error.
 - `--logging.format`: `raw`, `txt` or `json`, default `txt`
 - `--logging.sanitization`: `raw`, `json`, `txt` or `shell`, default `json`:
   control characters a peer puts in an address, a name or an error reach
-  lw's log escaped; `raw` writes them as they came
+  lw's log escaped; `raw` writes them as they came in the `raw` format, as
+  `txt` and `json` escape what they quote
 - `--logging.file.directory`: a path, default `./log`; the limits below
   delete only lw's own files in it
   ([Application Logging](configuration.md#application-logging))

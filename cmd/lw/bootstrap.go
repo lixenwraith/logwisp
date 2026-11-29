@@ -252,8 +252,9 @@ func configureFileLogging(logCfg *log.Config, cfg *config.Config) {
 	// not ten, bounds what a crash loses without costing a busy disk
 	logCfg.FlushIntervalMs = 1000
 	// The limits delete lw's files alone, so the directory can be shared,
-	// with a file sink among others
+	// with a file sink among others; files and links as the file sink's
 	logCfg.CleanupOwnFiles = true
+	logCfg.FileMode, logCfg.FollowSymlinks = 0o640, false
 	if cfg.Logging.File != nil {
 		logCfg.Directory = config.ExpandHome(cfg.Logging.File.Directory)
 		logCfg.Name = cfg.Logging.File.Name

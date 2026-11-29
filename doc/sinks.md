@@ -123,7 +123,8 @@ Options, each as type and default:
   `NAME.log` and rotates it to `NAME_YYMMDD_HHMMSS.log`, adding
   `_1`, `_2`, ... when that name is taken. The limits below count and delete
   only these files, so file sinks, lw's own log and other programs can share
-  the directory. What it creates of the path is `0750`. It refuses to start
+  the directory. What it creates of the path is `0750`, its files `0640`, the
+  umask aside. It refuses to start
   in a directory every user can write, where another could plant `NAME.log`
   as a link, and when `NAME.log` is a link, a FIFO or anything but a regular
   file.
