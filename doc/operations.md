@@ -97,9 +97,9 @@ Standard input survives a reload: one reader serves the process, so the new
 console source continues where the old one stopped, and no line is read twice.
 
 Plan reloads on a busy relay as you would a restart: a listener on a new
-address that fails to bind does so after the old service stopped, leaving lw
-without working pipelines until a corrected configuration reloads
-([Hot Reload](configuration.md#hot-reload)).
+address that fails to bind does so after the old service stopped, and lw
+starts the previous configuration again, rebuilt, its clients disconnected
+and its files read again per `from` ([Hot Reload](configuration.md#hot-reload)).
 
 ### Checking a configuration
 
@@ -180,8 +180,10 @@ query it with a client certificate or a token from `lw auth token`.
 
 Each counter, where it is reported, and what a rise means:
 
-- `dropped_entries` (source): downstream cannot keep up with the source; the
-  console and file sources never drop, they read slower
+- `dropped_entries` (source): downstream cannot keep up with the random
+  source, or an `http_chain` batch held more entries than `buffer_size`; the
+  others hold back while they run: they read slower, and the chain sources
+  stall their sinks, which count the drops at the edge
 - `total_dropped` (flow): the rate limit or filters are discarding entries,
   often by intent; `total_filtered` (flow and pipeline) is the filters' share.
   Both go on across a flow swapped in place, while each filter's own counters
@@ -301,8 +303,9 @@ sink backed up?), sink `total_processed`.
 
 A console sink never drops while its pipeline runs: when its output is slow
 (a paused terminal, a full pipe, a stalled log collector) its pipeline waits,
-and the pipeline's other sinks with it. Stdin and files are read slower;
-other sources queue, then drop and count `dropped_entries`. Where a service's
+and the pipeline's other sinks with it. Stdin, files and `tcp_chain` links
+are read slower, `http_chain` batches are refused for their sinks to retry,
+and the random source drops and counts `dropped_entries`. Where a service's
 stdout may stall, give it a `file` sink instead. A stop or reload waits on the
 output 2 s, then drops the sink's queue with a WARN. A closed stdout pipe ends
 lw with `SIGPIPE`.

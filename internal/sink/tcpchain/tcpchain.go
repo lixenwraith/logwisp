@@ -54,6 +54,7 @@ type TCPChainSink struct {
 	// failures survives a link that dies right after connecting, so a refusing
 	// source is retried with growing delays rather than in a tight loop.
 	conn          net.Conn
+	link          *link // conn's end, as its reader saw it
 	connectedAt   time.Time
 	failures      int
 	everConnected bool
@@ -311,11 +312,21 @@ func (t *TCPChainSink) line(dst []byte, event core.TransportEvent) []byte {
 	return line
 }
 
+// link is one connection's end: closed once the source closed or refused it,
+// refused set before
+type link struct {
+	ended   chan struct{}
+	refused bool
+}
+
 // deliver writes buf, holding what the socket has not taken across reconnects
 // until sent or shutdown; a line it took whole before a failure is not sent
 // again. Backpressure during outage propagates to the pipeline's drop counter.
 func (t *TCPChainSink) deliver(ctx context.Context, buf []byte) bool {
 	for {
+		if t.conn != nil && t.ended() {
+			t.dropEnded()
+		}
 		if t.conn == nil {
 			if t.failures > 0 && !t.waitBackoff(ctx, t.failures) {
 				return false
@@ -347,6 +358,10 @@ func (t *TCPChainSink) deliver(ctx context.Context, buf []byte) bool {
 		t.conn.SetWriteDeadline(time.Now().Add(t.writeTimeout))
 		if n, err := t.conn.Write(buf); err != nil {
 			buf = buf[bytes.LastIndexByte(buf[:n], '\n')+1:]
+			if t.ended() { // the source's close, which its reader made ours
+				t.dropEnded()
+				continue
+			}
 			t.writeErrors.Add(1)
 			t.failures++
 			t.logger.Warn("msg", "Chain write failed",
@@ -401,22 +416,24 @@ func (t *TCPChainSink) connect(ctx context.Context) error {
 	// could not otherwise see, EOF a close. Stop writing into either. The end
 	// of ctx closes the link too, cutting short a write in flight.
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	l := &link{ended: make(chan struct{})}
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
 		err := authz.AwaitClose(r)
 		stop()
 		conn.Close()
-		if errors.Is(err, authz.ErrRefused) {
+		if l.refused = errors.Is(err, authz.ErrRefused); l.refused {
 			t.logger.Warn("msg", "Chain link refused",
 				"component", "tcp_chain_sink",
 				"target", t.addr,
 				"error", err)
 		}
+		close(l.ended)
 	}()
 	t.connectedAt = time.Now()
 
-	t.conn = conn
+	t.conn, t.link = conn, l
 	t.connected.Store(true)
 	if t.everConnected {
 		t.reconnects.Add(1)
@@ -435,9 +452,36 @@ func (t *TCPChainSink) connect(ctx context.Context) error {
 func (t *TCPChainSink) closeConn() {
 	if t.conn != nil {
 		t.conn.Close()
-		t.conn = nil
+		t.conn, t.link = nil, nil
 	}
 	t.connected.Store(false)
+}
+
+// ended reports a link its source closed or refused; a conn no reader
+// watches has none
+func (t *TCPChainSink) ended() bool {
+	if t.link == nil {
+		return false
+	}
+	select {
+	case <-t.link.ended:
+		return true
+	default:
+		return false
+	}
+}
+
+// dropEnded lets go of a link its source ended. A refusal, or a link that did
+// not outlive backoff_min_ms, is a failure, so such a source is redialled
+// with growing waits; a long link's close (the source's idle timeout) is not,
+// and the next entry dials at once.
+func (t *TCPChainSink) dropEnded() {
+	if t.link.refused || time.Since(t.connectedAt) < time.Duration(t.config.BackoffMinMS)*time.Millisecond {
+		t.failures++
+	} else {
+		t.failures = 0
+	}
+	t.closeConn()
 }
 
 // waitBackoff sleeps for the computed delay, interruptible by shutdown

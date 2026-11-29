@@ -313,26 +313,44 @@ func TestFullRevocationListForgetsExpiredTokens(t *testing.T) {
 	m := &proxyMode{}
 	now := time.Now()
 	for i := range maxRevoked - 2 {
-		m.revoke(strconv.Itoa(i), now.Add(time.Hour))
+		m.revoke(strconv.Itoa(i), strconv.Itoa(i%32), now.Add(time.Hour))
 	}
-	m.revoke("expired-1", now.Add(-time.Second))
-	m.revoke("expired-2", now.Add(-time.Second))
-	if !m.revoke("late-1", now.Add(time.Hour)) { // the scan drops both expired tokens
+	m.revoke("expired-1", "u", now.Add(-time.Second))
+	m.revoke("expired-2", "u", now.Add(-time.Second))
+	if !m.revoke("late-1", "u", now.Add(time.Hour)) { // the scan drops both expired tokens
 		t.Fatal("a full list kept its expired tokens")
 	}
 	// From here, not the test's start: filling the list takes a while
 	soon := time.Now().Add(250 * time.Millisecond)
-	if !m.revoke("soon", soon) {
+	if !m.revoke("soon", "u", soon) {
 		t.Fatal("a list with room refused a token")
 	}
-	if m.revoke("late-2", now.Add(time.Hour)) {
+	if m.revoke("late-2", "u", now.Add(time.Hour)) {
 		t.Fatal("a list full of live tokens took another")
 	}
-	if !m.revoke("late-1", now.Add(time.Hour)) {
+	if !m.revoke("late-1", "u", now.Add(time.Hour)) {
 		t.Fatal("a full list refused a token it holds")
 	}
 	time.Sleep(time.Until(soon) + 10*time.Millisecond)
-	if !m.revoke("late-2", now.Add(time.Hour)) {
+	if !m.revoke("late-2", "u", now.Add(time.Hour)) {
 		t.Fatal("a full list kept a token that expired after its last scan")
+	}
+}
+
+// One user's logouts hold at most a sixteenth of the list: past it that
+// user's are refused, another's taken, and its expired ones make room again
+func TestOneUserHoldsAShareOfTheRevocationList(t *testing.T) {
+	m := &proxyMode{}
+	now := time.Now()
+	for i := range userShare - 1 {
+		m.revoke(strconv.Itoa(i), "busy", now.Add(time.Hour))
+	}
+	m.revoke("expiring", "busy", now.Add(100*time.Millisecond))
+	if m.revoke("one-more", "busy", now.Add(time.Hour)) || !m.revoke("other", "quiet", now.Add(time.Hour)) {
+		t.Fatal("a user past its share was taken, or another refused")
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !m.revoke("one-more", "busy", now.Add(time.Hour)) {
+		t.Fatal("a user's expired token kept its share full")
 	}
 }

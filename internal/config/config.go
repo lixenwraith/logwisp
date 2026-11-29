@@ -28,28 +28,19 @@ type Config struct {
 type LogConfig struct {
 	Output       string `toml:"output" lw:"enum=file|stdout|stderr|split|all|none" help:"where lw's own log goes; split: warn and error to stderr"`
 	Level        string `toml:"level" lw:"enum=debug|info|warn|error" help:"lowest level logged; without a file, warn"`
-	Format       string `toml:"format" lw:"enum=raw|txt|json,zero=the log default" help:"format of lw's own log"`
+	Format       string `toml:"format" lw:"enum=raw|txt|json,zero=txt" help:"format of lw's own log"`
 	Sanitization string `toml:"sanitization" lw:"enum=raw|json|txt|shell,zero=json" help:"how lw's own log escapes control characters"`
 
 	// File output settings (when Output includes "file" or "all")
 	File *LogFileConfig `toml:"file"`
-
-	// Accepted for older files: logging.output chooses the console
-	Console *LogConsoleConfig `toml:"console"`
 }
 
 type LogFileConfig struct {
 	Directory      string  `toml:"directory" lw:"hint=dir" help:"where file and all write; the limits below delete only lw's files in it"`
 	Name           string  `toml:"name" help:"base name of the files"`
-	MaxSizeMB      int64   `toml:"max_size_mb" help:"size at which a file rotates"`
-	MaxTotalSizeMB int64   `toml:"max_total_size_mb" help:"size of all lw's files there, beyond which the oldest go"`
-	RetentionHours float64 `toml:"retention_hours" help:"hours a file is kept; 0 keeps them"`
-}
-
-// LogConsoleConfig is logging.console, whose target has no effect:
-// logging.output chooses the console stream
-type LogConsoleConfig struct {
-	Target string `toml:"target" lw:"enum=stdout|stderr|split" help:"accepted without effect: logging.output chooses the console"`
+	MaxSizeMB      int64   `toml:"max_size_mb" lw:"min=0" help:"size at which a file rotates; 0, no limit"`
+	MaxTotalSizeMB int64   `toml:"max_total_size_mb" lw:"min=0" help:"size of all lw's files there, beyond which the oldest go; 0, no limit"`
+	RetentionHours float64 `toml:"retention_hours" lw:"min=0" help:"hours a file is kept; 0 keeps them"`
 }
 
 // --- Pipeline ---
@@ -80,17 +71,16 @@ type FlowConfig struct {
 
 // HeartbeatConfig defines settings for periodic keep-alive or status messages
 type HeartbeatConfig struct {
-	Enabled          bool   `toml:"enabled,omitempty" help:"send heartbeats; false keeps these settings and sends none"`
-	IntervalMS       int64  `toml:"interval_ms,omitempty" default:"1000" lw:"min=100" help:"milliseconds between heartbeats"`
-	IncludeTimestamp bool   `toml:"include_timestamp,omitempty" help:"stamp each heartbeat with its time"`
-	IncludeStats     bool   `toml:"include_stats,omitempty" help:"add type, beat_count and, from the second beat, the measured interval_ms"`
-	Format           string `toml:"format,omitempty" default:"txt" lw:"enum=txt|json|raw" help:"kept for older files; heartbeats are written in the flow's format"`
+	Enabled          bool  `toml:"enabled,omitempty" help:"send heartbeats; false keeps these settings and sends none"`
+	IntervalMS       int64 `toml:"interval_ms,omitempty" default:"1000" lw:"min=100" help:"milliseconds between heartbeats"`
+	IncludeTimestamp bool  `toml:"include_timestamp,omitempty" help:"stamp each heartbeat with its time"`
+	IncludeStats     bool  `toml:"include_stats,omitempty" help:"add type, beat_count and, from the second beat, the measured interval_ms"`
 }
 
 // FormatConfig is how a pipeline writes its entries
 type FormatConfig struct {
 	Type            string `toml:"type,omitempty" default:"raw" lw:"enum=raw|txt|json" help:"raw writes each message as it came, txt a line with time and level, json one object an entry"`
-	Flags           int64  `toml:"flags,omitempty" lw:"zero=by type" help:"for experts, a sum of bits over the type's choice: 1 writes messages verbatim, 16 drops the time, 32 the level"`
+	Flags           int64  `toml:"flags,omitempty" lw:"min=0,max=63,zero=by type" help:"for experts, a sum of bits over the type's choice: 1 writes messages verbatim, 16 drops the time, 32 the level"`
 	TimestampFormat string `toml:"timestamp_format,omitempty" lw:"zero=RFC 3339 with nanoseconds" help:"timestamp layout: the reference time 2006-01-02 15:04:05 written as timestamps should look, such as 02 Jan 15:04"`
 	SanitizerPolicy string `toml:"sanitizer_policy,omitempty" lw:"enum=raw|json|txt|shell,zero=by type" help:"how control characters are escaped"`
 }
@@ -141,10 +131,9 @@ type FilterConfig struct {
 // --- Sources ---
 
 type PluginSourceConfig struct {
-	ID         string         `toml:"id"`
-	Type       string         `toml:"type"`
-	Config     map[string]any `toml:"config"`
-	ConfigFile string         `toml:"config_file,omitempty"` // accepted, never read
+	ID     string         `toml:"id"`
+	Type   string         `toml:"type"`
+	Config map[string]any `toml:"config"`
 }
 
 type NullSourceOptions struct{}
@@ -198,10 +187,9 @@ type HTTPChainSourceOptions struct {
 // --- Sinks ---
 
 type PluginSinkConfig struct {
-	ID         string         `toml:"id"`
-	Type       string         `toml:"type"`
-	Config     map[string]any `toml:"config"`
-	ConfigFile string         `toml:"config_file,omitempty"` // accepted, never read
+	ID     string         `toml:"id"`
+	Type   string         `toml:"type"`
+	Config map[string]any `toml:"config"`
 }
 
 type NullSinkOptions struct{}
