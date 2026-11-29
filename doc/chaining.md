@@ -101,14 +101,10 @@ Line size is bounded at 1 MiB. An oversized line is a protocol violation and
 terminates the connection, because the scanner cannot resynchronize afterwards.
 The cap applies to the encoded line, envelope and JSON escapes included, so a
 message near 1 MiB exceeds it (the console and file sources cut lines at
-1 MiB). On `tcp_chain` such an entry ends the link. If the socket took the
-whole line, the entry is lost, together with any line the sink writes before it
-notices the close. If the line overruns the cap by more than the socket buffers
-hold, as a message of control characters can (most escape to six bytes), the
-write fails and the sink resends the line on every reconnect: the link stalls
-until a stop or reload, and later entries count in `total_dropped_by_sink`. The
-sink does not yet drop a line the source must refuse. On `http_chain` such an
-entry fails its whole batch with `400`, which the sink drops.
+1 MiB). A chain sink drops an entry whose line would pass the cap, as a
+message of control characters can (most escape to six bytes), counted in
+`oversized`, so the link and the batch stand; a longer line from another
+writer ends a `tcp_chain` link and fails an `http_chain` batch with `400`.
 
 Under `auth.type = "scram"` the hello also carries the SCRAM client-first
 message, and three more lines precede the entries, each one JSON object of at
@@ -140,12 +136,15 @@ the preamble expressed as headers.
   - `Content-Type`: `application/x-ndjson`.
   - `Authorization`: `Bearer <token>`, under `scram`.
 - Response header
-  - `X-Logwisp-Accepted`: the number of entries ingested.
+  - `X-Logwisp-Accepted`: the number of entries decoded, those a full
+    pipeline then drops included.
 
-Responses: `204` on success; `400` for a bad protocol version or a transfer
-error, a line over 1 MiB included; `413` past `max_body_bytes`; `404` for
-another path; `405` for a non-`POST` method; `429` (with `Retry-After`) past
-`acl.requests_per_second_per_client`; `401` for a missing, invalid or expired
+Responses: `204` on success; `400` for a bad protocol version, a malformed
+node label or a transfer error, a line over 1 MiB included; `413` past
+`max_body_bytes`; `404` for another path; `405` for a non-`POST` method;
+`429` (with `Retry-After`) past `acl.requests_per_second_per_client`; `503`
+when the bodies being read pass 64 times `max_body_bytes` or the source is
+stopping, which the sink retries; `401` for a missing, invalid or expired
 token; `403` for a refused certificate or node label.
 
 Under `scram` the sink first logs in with two `POST /auth` requests, each

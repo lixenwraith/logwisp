@@ -223,7 +223,7 @@ func (p Plugin) checkNetwork(n networked) error {
 }
 
 // Check holds the rules between tls keys on a listener or a dialer; a table
-// not enabled is ignored whole
+// not enabled may hold min_version alone
 func (o *TLSOptions) Check(listener bool) error {
 	if o == nil {
 		return nil

@@ -20,7 +20,6 @@ import (
 	"github.com/lixenwraith/log"
 )
 
-// Service manages a collection of log processing pipelines
 type Service struct {
 	pipelines    map[string]*pipeline.Pipeline
 	mu           sync.RWMutex
@@ -112,12 +111,11 @@ func (svc *Service) Start(names ...string) error {
 	return errs
 }
 
-// Patch puts cfg's flows in place of the running ones when cfg differs from
-// what runs in flows alone, and reports whether it did: sources and sinks run
-// on, their clients, sessions and file positions kept. Every changed flow is
-// built before any is swapped, so an error changes nothing. False, with no
-// error, changes nothing either: the pipelines differ in more than their
-// flows, or the service shut down, and the caller rebuilds.
+// Patch swaps in cfg's flows when cfg differs from what runs in flows alone,
+// and reports whether it did: sources and sinks run on with their clients,
+// sessions and file positions. Every changed flow is built before any swaps,
+// so an error changes nothing; so does false, when the pipelines differ in
+// more than flows or the service shut down, and the caller rebuilds.
 func (svc *Service) Patch(cfg *config.Config) (bool, error) {
 	svc.mu.Lock() // SetFlow sets a pipeline's Config.Flow, which Patch reads
 	defer svc.mu.Unlock()

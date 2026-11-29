@@ -444,7 +444,8 @@ client certificates are unchanged.
   refused at its first read, as any peer can write one.
 - The connection then reports the client (an IPv4-mapped one as IPv4) to the
   rules, SCRAM [throttling](#throttling), sessions and logs. Session metadata
-  keeps the proxy as `peer_addr`, and a refusal's WARN names it.
+  keeps the proxy as `peer_addr`, as does an acl refusal's WARN; TLS and auth
+  refusals name the client alone.
 - `acl_proxy_headers` counts the headers read.
 - The `http` sink's proxy mode is the L7 counterpart: `trusted_proxies` trusts
   `X-Forwarded-For` from a proxy that ends TLS, `proxy_from` a PROXY header
@@ -453,7 +454,7 @@ client certificates are unchanged.
 ## Startup Warnings
 
 Some settings work but are usually mistakes. Each plugin reports them at WARN
-when it is constructed, so startup and every reload repeat them:
+when it is constructed, so startup and every rebuild repeat them:
 
 - a certificate in `cert_file`, `ca_file`, `client_ca_file` or
   `issuer_cert_file` that has expired, is not yet valid, or expires within 30
@@ -487,14 +488,18 @@ Each listener logs the peers it refuses through one throttle:
   `refused_since_last_warn`; the rest are DEBUG (`--logging.level=debug`
   shows each). No peer floods lw's log, or pushes journald's rate limit over
   the refusals it means to hide.
-- The counters keep every one: `acl_denied`, `acl_limited`, `auth_rejected`,
-  `rejected_conns`, `tls_handshake_errors`.
+- The counters keep most: `acl_denied`, `acl_limited`, `auth_rejected`,
+  `rejected_conns`, `rejected_requests`, and `tls_handshake_errors` on the
+  `tcp` sink and `tcp_chain` source. An HTTP listener's failed handshake is
+  logged, not counted; a bad `tcp_chain` hello is counted only under `scram`;
+  an `http_chain` request refused for its protocol or node header is
+  counted, not logged.
 
 ## Certificates made at startup
 
 A listener needs no certificate files. With `self_signed = true`, or with
 `issuer_cert_file` and `issuer_key_file`, it makes an ECDSA P-256 key once per
-process and, at startup and every reload, a certificate for it valid 397 days
+process and, at startup and every rebuild, a certificate for it valid 397 days
 (never past the issuer), for `hosts`, its `host` (unless a wildcard),
 `os.Hostname()`, `localhost`, `127.0.0.1` and `::1`. Every such listener of
 one process shares that key, self-signed or issued, so one pin matches them
@@ -621,8 +626,9 @@ A client whose certificate is valid but whose identity is not authorized gets
 past the handshake and is refused by the policy:
 
 ```
-WARN msg "Connection rejected by auth policy" component tcp_chain_source ...
-     remote_addr <addr> error "auth: refused: identity \"edge-99\" is not allowed"
+WARN msg "Connection rejected by auth policy; more within a minute are DEBUG"
+     component tcp_chain_source ... remote_addr <addr>
+     error "auth: refused: identity \"edge-99\" is not allowed" refused_since_last_warn 0
 ```
 
 Policy rejections are counted in the plugin's `auth_rejected` statistic; the
@@ -714,11 +720,13 @@ shows the mode as `certificate=independent`, or as the bound field, such as
 
 The `http` sink and `http_chain` source answer a login at `POST /auth` with a
 bearer token: an HS256 JWT valid for `token_lifetime_ms` (default 15 minutes)
-and signed with a key drawn when the plugin is built, so **every reload revokes
-every token** (a rejected reload keeps the running service and its tokens). A
+and signed with a key drawn when the plugin is built, so **every rebuild
+revokes every token**: `SIGHUP`, or an edit beyond the flows (an edit of flows
+alone swaps them in place, and a rejected reload keeps the running service,
+both with their tokens). A
 missing, invalid or expired token gets `401` with `WWW-Authenticate: Bearer
 realm="logwisp"`. An SSE stream is checked when it connects and then outlives
-its token; a reload ends it. TCP has no tokens: each connection runs its own
+its token; a rebuild ends it. TCP has no tokens: each connection runs its own
 exchange.
 
 ### Throttling
@@ -733,17 +741,17 @@ holds, a stray one or one later than 30 s, takes a token too. At most 4
 exchanges per address may be unfinished: an HTTP challenge never answered
 holds its slot for up to 30 s, a TCP connection that ends mid-exchange frees
 it at once. A refused start or proof answers `too many attempts` (HTTP `429`)
-and counts `auth_throttled`; the table holds
-65,536 addresses and refuses new ones when full. Separately, at most 4,096
-exchanges may be in flight per listener, 256 of them from one /48 (past
-those, `too many attempts`). A login past 4,096 drops the oldest exchange not
-being verified, whose proof then fails (`authentication failed`), so
-challenges nobody answers cannot shut new logins out. Only while all 4,096
-are being verified, or while the plugin stops, does a login get `busy` (HTTP
-`503`), counting `auth_busy`; neither it nor `too many attempts` counts in
-`auth_rejected`. Peers behind one NAT, or one passthrough proxy that
-sends no PROXY header, share a bucket: there, one client can exhaust every
-other client's logins.
+and counts `auth_throttled`; the table holds 65,536 addresses and refuses new
+ones when full. Separately, at most 256 exchanges from one /48 may be
+unfinished (past them, `too many attempts`), and 4,096 per listener: a login
+past 4,096 drops the oldest exchange not being verified, whose proof then
+fails (`authentication failed`), so challenges nobody answers cannot shut new
+logins out. Only while all 4,096 are being verified, or while the plugin
+stops, does a login get `busy` (HTTP `503`; a proof the stop cuts short reads
+`authentication failed`), counting `auth_busy`; neither it nor `too many
+attempts` counts in `auth_rejected`. Peers behind one NAT, or one
+passthrough proxy that sends no PROXY header, share a bucket: there, one
+client can exhaust every other client's logins.
 
 ### Credentials file
 
@@ -781,7 +789,7 @@ different users.
 
 `username` and `password_file` on a listener replace `credentials_file`: one
 user whose verifier is derived in memory when the plugin is built (one
-Argon2id at startup and each reload, never per login), with a decoy key drawn
+Argon2id at startup and each rebuild, never per login), with a decoy key drawn
 once per process. Nothing is written. It suits a temporary pipe or a single
 edge. `password_file` is read by what it names, on either side:
 
@@ -886,8 +894,9 @@ location /logs/ {
 - **Trust.** Every other peer gets `403` on every path. `X-Forwarded-Proto`
   must be `https` on every hop, so a site accidentally served in plaintext fails
   closed. The client is the rightmost `X-Forwarded-For` hop that is not a
-  proxy; throttling, sessions and logs use it. List only the proxies: a client
-  inside a listed range is trusted to name its own hops.
+  proxy; throttling, sessions and logs use it. A hop that is not an address,
+  or carries a zone, refuses the request (`403`). List only the proxies: a
+  client inside a listed range is trusted to name its own hops.
 - **Unbound logins.** The browser cannot see a certificate LogWisp could bind
   to, so proofs are unbound and a party on the hop between proxy and LogWisp
   could relay a login. Keep that hop on loopback or a trusted network, or
@@ -899,7 +908,9 @@ location /logs/ {
   accept it or a bearer token, so `new EventSource("/logs/stream")` works on any
   page of the site, beside the site's own Basic auth too, and `lw auth token
   --unbound` keeps working. `POST /auth` with `{"logout": true}` clears the
-  cookie and revokes the token until it expires. `/auth` takes only
+  cookie and revokes the token until it expires; with 65,536 logged-out
+  tokens remembered it answers `busy` (`503`, counting `auth_busy`) and the
+  token lives out its lifetime. `/auth` takes only
   `application/json`, which a cross-origin page cannot send without a preflight.
 - **Private windows.** Private or incognito windows keep cookies in memory,
   apart from normal windows: they sign in on their own, and the session ends at

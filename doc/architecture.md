@@ -46,8 +46,9 @@ Package map:
 - `internal/format`: adapter over the `lixenwraith/log` formatter and
   sanitizer.
 - `internal/source`, `internal/sink`: the `Source` and `Sink` interfaces and
-  their stats, and the stop helpers network sinks share (`sink.FlushBound`,
-  `FlushContext`, `Drain`); their subpackages are the plugins.
+  their stats, the write batching sinks share (`sink.Batch`), and the stop
+  helpers network sinks share (`sink.FlushBound`, `FlushContext`, `Drain`);
+  their subpackages are the plugins.
 - `internal/plugin`: global factory registry populated by plugin `init()`.
 - `internal/chain`: chain wire protocol: hello preamble, entry codec, backoff.
 - `internal/tlsx`: the single seam between `TLSOptions` and `crypto/tls`; also
@@ -97,10 +98,11 @@ instance of a single type fails, naming both pipelines.
    the source's `dropped_entries` counter. The console and file sources wait
    instead, since stdin and files can simply be read later.
 2. **Flow** applies, in order: rate limit → filter chain → formatter. A rate
-   limit or filter drop ends the entry's life and increments
-   `flow.total_dropped`, a filter's also `flow.total_filtered`. The verdict,
-   passed or the stage that dropped it (a filter by its index), goes to the
-   pipeline's tap when a viewer set one, as `lw --tui`'s live view does.
+   limit or filter drop, or a format failure, ends the entry's life and
+   increments `flow.total_dropped`, a filter's also `flow.total_filtered`.
+   The verdict, passed or the stage that dropped it (a filter by its index),
+   goes to the pipeline's tap when a viewer set one, as `lw --tui`'s live
+   view does.
 3. The formatter output becomes a `core.TransportEvent`, which carries both the
    formatted `Payload` and the original structured `Entry`. A pipeline whose
    sinks are all chain sinks, which send the entry, skips the formatter
@@ -137,7 +139,8 @@ loses nothing. Each stage drops and counts instead of waiting:
 
 - Source → subscriber: a full channel drops the entry; source
   `dropped_entries`. The console and file sources wait instead and read later.
-- Flow: the rate limiter or a filter rejection drops it; `flow.total_dropped`.
+- Flow: the rate limiter, a filter rejection or a format failure drops it;
+  `flow.total_dropped`.
 - Pipeline → sink: a full sink input drops it for that sink only; the sink's
   `dropped_entries` in the pipeline's `sinks`, summed as the pipeline's
   `total_dropped_by_sink`, and shown on the sink's node by `lw --tui` while
@@ -155,13 +158,13 @@ loses nothing. Each stage drops and counts instead of waiting:
   their text, four ticks of what the view reads, so long lines queue no more
   than it shows.
 
-The `tcp_chain` sink is the one deliberate exception. It holds a line across
-reconnects until it is written or the sink stops (shutdown or reload, after
-`sink.FlushBound`), so a downstream outage propagates backwards as a full
-input buffer and surfaces as `total_dropped_by_sink` on the pipeline rather
-than as silent data loss inside the sink. The `http_chain` sink retries a
-batch with backoff, and drops it only on a non-retryable response or on
-shutdown (`dropped_batches`).
+The chain sinks are the deliberate exceptions. The `tcp_chain` sink holds a
+line across reconnects until it is written or the sink stops (shutdown or
+reload, after `sink.FlushBound`); the `http_chain` sink retries a batch with
+backoff, and drops it only on a non-retryable response or on shutdown
+(`dropped_batches`). Either way a downstream outage propagates backwards as a
+full input buffer and surfaces as `total_dropped_by_sink` on the pipeline
+rather than as silent data loss inside the sink.
 
 ## Concurrency Model
 

@@ -385,7 +385,7 @@ func (p *Policy) permits(name string) bool {
 }
 
 // ResolveNode returns the node label for a connection. With no policy, or
-// node_binding "none", trust_node governs as before: the declared label stands
+// node_binding "none", trust_node governs: the declared label stands
 // only when trusted and non-empty, otherwise fallback (the remote address) is
 // used. Otherwise the label is bound to the authenticated identity.
 func (p *Policy) ResolveNode(declared, fallback string, trustNode bool, id Identity) (string, error) {
@@ -440,7 +440,6 @@ func (p *Policy) NodeBinding() string {
 	return p.binding
 }
 
-// Enabled reports whether a policy is in force
 func (p *Policy) Enabled() bool { return p != nil }
 
 // NeedsLogin reports a scram listener: its clients log in at /auth before any
@@ -573,7 +572,6 @@ func (p *Policy) Describe() string {
 	return fmt.Sprintf("%s identity=%s allow=[%s] node_binding=%s", MethodMTLS, p.identity, scope, p.binding)
 }
 
-// Rejected returns the number of authorization failures
 func (p *Policy) Rejected() uint64 {
 	if p == nil {
 		return 0

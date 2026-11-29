@@ -1,4 +1,4 @@
-.Dd November 11, 2026
+.Dd November 29, 2026
 .Dt LW 1
 .Os
 .Sh NAME
@@ -313,12 +313,12 @@ and
 .Cm all
 modes write in
 .Pq default Pa ./log .
-It must be
+The limits below count and delete only the files of
 .Nm Ns 's
-alone: the limits below count and delete every
-.Pa .log
-file in it but the one being written, and old ones are also deleted when the
-disk has less than 10 MB free.
+own log there,
+.Ar name Ns Pa .log
+and its rotations, so the directory can be shared; old ones are also deleted
+when the disk has less than 10 MB free.
 .It Fl \-logging.file.name= Ns Ar name
 The log file's name before
 .Pa .log
@@ -331,16 +331,16 @@ Start a new file when the current one would pass
 megabytes
 .Pq default 100, 0 for no limit .
 .It Fl \-logging.file.max_total_size_mb= Ns Ar n
-Delete the oldest
-.Pa .log
-files in the directory when all of them pass
+Delete the oldest of
+.Nm Ns 's
+files there when all of them pass
 .Ar n
 megabytes
 .Pq default 1000, 0 for no limit .
 .It Fl \-logging.file.retention_hours= Ns Ar hours
-Delete the
-.Pa .log
-files in the directory older than
+Delete
+.Nm Ns 's
+files there older than
 .Ar hours
 .Pq default 168, 0 to keep them .
 .It Fl \-logging.console.target= Ns Ar target
@@ -567,13 +567,17 @@ Create a certificate authority,
 .Pa dir/ca.crt
 and
 .Pa dir/ca.key ,
-valid 3650 days.
+valid 3650 days unless
+.Fl \-days
+says otherwise, from 1 to 36500.
 .It Cm cert Fl \-ca\-dir Ar dir Fl \-name Ar name Oo Fl \-hosts Ar names Oc Oo Fl \-server Oc Oo Fl \-client Oc Oo Fl \-days Ar n Oc Op Fl \-out Ar dir
 Issue
 .Pa name.crt
 and
 .Pa name.key
-from that authority, valid 397 days and never past it.
+from that authority, valid 397 days unless
+.Fl \-days
+says otherwise, and never past it.
 .Fl \-hosts
 .Pq or Fl \-host
 lists the DNS names and addresses a server certificate carries
@@ -581,7 +585,9 @@ lists the DNS names and addresses a server certificate carries
 .Ar name
 is also the subject, the identity
 .Cm auth.type=mtls
-checks.
+checks, and the files' name: not
+.Cm ca ,
+without a leading dot or a slash.
 One of
 .Fl \-server
 and
@@ -860,6 +866,8 @@ is ignored, as under
 On the
 .Fl \-tui
 screen,
+.Dv SIGINT
+(from another process: Ctrl-C there is a key),
 .Dv SIGTERM
 and
 .Dv SIGHUP
@@ -883,14 +891,11 @@ Prefix each line with the time, the level found in it and the source:
 $ tail \-F app.log | lw \-\-format txt
 .Ed
 .Pp
-Serve standard input as a live stream on the loopback address only, since
-the
-.Cm http
-sink listens on every IPv4 address by default, and read it from another
-terminal as server-sent events; a client gets the lines that arrive while it
-is connected:
+Serve standard input as a live stream, on 127.0.0.1 as every listener unless
+told otherwise, and read it from another terminal as server-sent events; a
+client gets the lines that arrive while it is connected:
 .Bd -literal -offset indent
-$ journalctl \-f | lw \-\-sink http:host=127.0.0.1,port=8080
+$ journalctl \-f | lw \-\-sink http:port=8080
 $ curl \-N http://127.0.0.1:8080/stream
 .Ed
 .Pp

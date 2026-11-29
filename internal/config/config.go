@@ -7,11 +7,10 @@ package config
 
 // --- LogWisp Configuration Options ---
 
-// Config is the top-level configuration structure for the LogWisp application
 type Config struct {
 	Quiet bool `toml:"quiet" help:"silence lw's own log and notices; pipeline output still flows"`
 
-	// "auto" is a terminal with NO_COLOR unset and TERM not dumb
+	// "auto" is a terminal with NO_COLOR empty or unset and TERM not dumb
 	Color string `toml:"color" lw:"enum=auto|always|never" help:"stamps, levels, sources and fields in color on console sinks without their own"`
 
 	StatusReporter   bool `toml:"status_reporter" help:"log pipeline statistics every 30 s at debug; without a file, off"`
@@ -26,7 +25,6 @@ type Config struct {
 
 // --- Logging Options ---
 
-// LogConfig represents the logging configuration for the LogWisp application itself
 type LogConfig struct {
 	Output       string `toml:"output" lw:"enum=file|stdout|stderr|split|all|none" help:"where lw's own log goes; split: warn and error to stderr"`
 	Level        string `toml:"level" lw:"enum=debug|info|warn|error" help:"lowest level logged; without a file, warn"`
@@ -40,7 +38,6 @@ type LogConfig struct {
 	Console *LogConsoleConfig `toml:"console"`
 }
 
-// LogFileConfig defines settings for file-based application logging
 type LogFileConfig struct {
 	Directory      string  `toml:"directory" lw:"hint=dir" help:"where file and all write; the limits below delete only lw's files in it"`
 	Name           string  `toml:"name" help:"base name of the files"`
@@ -57,7 +54,6 @@ type LogConsoleConfig struct {
 
 // --- Pipeline ---
 
-// PipelineConfig defines a complete data flow from sources to sinks
 type PipelineConfig struct {
 	Name string      `toml:"name"`
 	Flow *FlowConfig `toml:"flow"`
@@ -109,7 +105,6 @@ const (
 	PolicyDrop
 )
 
-// RateLimitConfig defines the configuration for pipeline-level rate limiting
 type RateLimitConfig struct {
 	EntriesPerSecond  float64 `toml:"entries_per_second,omitempty" lw:"min=0,zero=off" help:"entries a second let through; unset, the stage limits nothing, sizes included"`
 	BurstEntries      float64 `toml:"burst_entries,omitempty" lw:"min=0,zero=one second's worth" help:"entries that may pass in a burst before entries_per_second holds them back; at least 1"`
@@ -137,7 +132,6 @@ const (
 	FilterLogicAnd FilterLogic = "and"
 )
 
-// FilterConfig represents the configuration for a single filter
 type FilterConfig struct {
 	Type     FilterType  `toml:"type,omitempty" default:"include" lw:"enum=include|exclude" help:"pass only matching entries, or drop them"`
 	Logic    FilterLogic `toml:"logic,omitempty" default:"or" lw:"enum=or|and" help:"match any pattern, or all"`
@@ -146,7 +140,6 @@ type FilterConfig struct {
 
 // --- Sources ---
 
-// PluginSourceConfig represents a source plugin instance configuration
 type PluginSourceConfig struct {
 	ID         string         `toml:"id"`
 	Type       string         `toml:"type"`
@@ -154,10 +147,8 @@ type PluginSourceConfig struct {
 	ConfigFile string         `toml:"config_file,omitempty"` // accepted, never read
 }
 
-// NullSourceOptions defines settings for a null source (no configuration needed)
 type NullSourceOptions struct{}
 
-// RandomSourceOptions defines settings for a random log generator source
 type RandomSourceOptions struct {
 	IntervalMS int64  `toml:"interval_ms" default:"500" lw:"min=1" help:"milliseconds between entries"`
 	JitterMS   int64  `toml:"jitter_ms" lw:"min=0,zero=none" help:"milliseconds the interval varies by, half each way; at most the interval"`
@@ -166,7 +157,6 @@ type RandomSourceOptions struct {
 	Special    bool   `toml:"special" help:"mix in control and non-ASCII bytes"`
 }
 
-// FileSourceOptions defines settings for a file-based source
 type FileSourceOptions struct {
 	Directory       string `toml:"directory" lw:"required,hint=dir" help:"directory whose files are followed"`
 	Pattern         string `toml:"pattern" default:"*" lw:"hint=glob" help:"glob the file names match"`
@@ -175,13 +165,10 @@ type FileSourceOptions struct {
 	From            string `toml:"from" default:"end" lw:"enum=start|end" help:"where reading a newly found file starts"`
 }
 
-// ConsoleSourceOptions defines settings for a stdin-based source
 type ConsoleSourceOptions struct {
 	BufferSize int64 `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
 }
 
-// TCPChainSourceOptions defines settings for a stdlib TCP listener ingesting
-// NDJSON entries from upstream logwisp tcp_chain sinks
 type TCPChainSourceOptions struct {
 	TLS            *TLSOptions  `toml:"tls" help:"TLS for the connections it accepts"`
 	Host           string       `toml:"host" default:"127.0.0.1" lw:"hint=host" help:"address to listen on, one family per listener: 127.0.0.1 or ::1 this machine only, 0.0.0.0 every IPv4 interface, :: every IPv6 interface"`
@@ -189,14 +176,12 @@ type TCPChainSourceOptions struct {
 	BufferSize     int64        `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
 	MaxConnections int64        `toml:"max_connections" lw:"min=0,zero=unlimited" help:"connections at once"`
 	ReadTimeoutMS  int64        `toml:"read_timeout_ms" default:"300000" lw:"min=0,zero=none" help:"milliseconds a connection may idle"`
-	HelloTimeoutMS int64        `toml:"hello_timeout_ms" default:"10000" lw:"min=1" help:"milliseconds for a peer's hello"`
+	HelloTimeoutMS int64        `toml:"hello_timeout_ms" default:"10000" lw:"min=1" help:"milliseconds for a peer's hello, and under scram its whole login"`
 	TrustNode      bool         `toml:"trust_node" default:"true" help:"keep the node label a peer declares; off, the label is its address"`
 	Auth           *AuthOptions `toml:"auth" help:"how peers authenticate: mtls by client certificate, scram by user and password"`
 	ACL            *ACLOptions  `toml:"acl" help:"client addresses admitted or refused, and per-client limits"`
 }
 
-// HTTPChainSourceOptions defines settings for a stdlib HTTP listener ingesting
-// NDJSON batches from upstream logwisp http_chain sinks
 type HTTPChainSourceOptions struct {
 	TLS           *TLSOptions  `toml:"tls" help:"TLS for the connections it accepts"`
 	Host          string       `toml:"host" default:"127.0.0.1" lw:"hint=host" help:"address to listen on, one family per listener: 127.0.0.1 or ::1 this machine only, 0.0.0.0 every IPv4 interface, :: every IPv6 interface"`
@@ -212,7 +197,6 @@ type HTTPChainSourceOptions struct {
 
 // --- Sinks ---
 
-// PluginSinkConfig represents a sink plugin instance configuration
 type PluginSinkConfig struct {
 	ID         string         `toml:"id"`
 	Type       string         `toml:"type"`
@@ -220,10 +204,8 @@ type PluginSinkConfig struct {
 	ConfigFile string         `toml:"config_file,omitempty"` // accepted, never read
 }
 
-// NullSinkOptions defines settings for a null sink (no configuration needed)
 type NullSinkOptions struct{}
 
-// ConsoleSinkOptions defines settings for a console-based sink
 type ConsoleSinkOptions struct {
 	Target     string `toml:"target" default:"stdout" lw:"enum=stdout|stderr" help:"stream written to"`
 	BufferSize int64  `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
@@ -231,7 +213,6 @@ type ConsoleSinkOptions struct {
 	Color      string `toml:"color" default:"auto" lw:"enum=auto|always|never" help:"stamps, levels, sources and fields in color; unset, the top-level color"`
 }
 
-// FileSinkOptions defines settings for a file-based sink
 type FileSinkOptions struct {
 	Directory       string  `toml:"directory" lw:"required,hint=dir" help:"directory written to"`
 	Name            string  `toml:"name" lw:"required" help:"base name of the files"`
@@ -243,7 +224,6 @@ type FileSinkOptions struct {
 	FlushIntervalMs int64   `toml:"flush_interval_ms" default:"100" lw:"min=1" help:"milliseconds between flushes"`
 }
 
-// TCPSinkOptions defines settings for a TCP server sink
 type TCPSinkOptions struct {
 	TLS               *TLSOptions  `toml:"tls" help:"TLS for the connections it accepts"`
 	Host              string       `toml:"host" default:"127.0.0.1" lw:"hint=host" help:"address to listen on, one family per listener: 127.0.0.1 or ::1 this machine only, 0.0.0.0 every IPv4 interface, :: every IPv6 interface"`
@@ -258,7 +238,6 @@ type TCPSinkOptions struct {
 	ACL               *ACLOptions  `toml:"acl" help:"client addresses admitted or refused, and per-client limits"`
 }
 
-// HTTPSinkOptions defines settings for an HTTP SSE server sink
 type HTTPSinkOptions struct {
 	TLS              *TLSOptions  `toml:"tls" help:"TLS for the connections it accepts"`
 	Host             string       `toml:"host" default:"127.0.0.1" lw:"hint=host" help:"address to listen on, one family per listener: 127.0.0.1 or ::1 this machine only, 0.0.0.0 every IPv4 interface, :: every IPv6 interface"`
@@ -276,8 +255,6 @@ type HTTPSinkOptions struct {
 	ACL              *ACLOptions  `toml:"acl" help:"client addresses admitted or refused, and per-client limits"`
 }
 
-// TCPChainSinkOptions defines settings for a stdlib TCP client forwarding
-// entries to a downstream logwisp tcp_chain source
 type TCPChainSinkOptions struct {
 	TLS               *TLSOptions  `toml:"tls" help:"TLS to the source it connects to"`
 	Node              string       `toml:"node" lw:"zero=the host name" help:"origin label of the entries"`
@@ -293,8 +270,6 @@ type TCPChainSinkOptions struct {
 	Auth              *AuthOptions `toml:"auth" help:"how it authenticates with the source: scram logs in, mtls checks the source's identity"`
 }
 
-// HTTPChainSinkOptions defines settings for a stdlib HTTP client posting
-// NDJSON batches to a downstream logwisp http_chain source
 type HTTPChainSinkOptions struct {
 	TLS              *TLSOptions  `toml:"tls" help:"TLS to the source it connects to"`
 	Node             string       `toml:"node" lw:"zero=the host name" help:"origin label of the entries"`
@@ -360,7 +335,7 @@ type TLSOptions struct {
 	SelfSigned         bool     `toml:"self_signed" lw:"listener,chain_listener" help:"a self-signed certificate on a key made at startup"`
 	IssuerCertFile     string   `toml:"issuer_cert_file" lw:"listener,chain_listener,hint=file" help:"CA certificate file (lw tls ca) that signs a certificate made at startup"`
 	IssuerKeyFile      string   `toml:"issuer_key_file" lw:"listener,chain_listener,hint=file" help:"key of issuer_cert_file"`
-	Hosts              []string `toml:"hosts" lw:"listener,chain_listener" help:"more names and addresses for a certificate made at startup, which always carries host, this machine's name and localhost"`
+	Hosts              []string `toml:"hosts" lw:"listener,chain_listener" help:"more names and addresses for a certificate made at startup, which also carries host (unless a wildcard), this machine's name, localhost, 127.0.0.1 and ::1"`
 	ClientAuth         bool     `toml:"client_auth" lw:"listener,chain_listener" help:"require and verify client certificates"`
 	ClientCAFile       string   `toml:"client_ca_file" lw:"listener,chain_listener,hint=file" help:"CA bundle verifying client certificates"`
 	CAFile             string   `toml:"ca_file" lw:"dialer,hint=file,zero=the system roots" help:"CA bundle verifying the server"`

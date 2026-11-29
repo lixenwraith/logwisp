@@ -49,8 +49,8 @@ Every listener and dialer keeps strictly to the family of its `host`:
 Listeners:
 
 - `tcp` sink: raw stream; broadcasts formatted payloads to clients.
-- `http` sink: HTTP SSE; a browser viewer at `/`, the live stream and status
-  JSON.
+- `http` sink: HTTP SSE; a browser viewer at `/` (under `scram`, only in
+  proxy mode), the live stream and status JSON.
 - `tcp_chain` source: chain v1; ingests a persistent NDJSON stream.
 - `http_chain` source: chain v1; ingests NDJSON batches over POST.
 
@@ -61,10 +61,11 @@ Dialers:
 
 There is no port registry and no default port: `port` is required on every
 network plugin. Two sinks on the same port pass `lw --check` and fail at bind
-when the service starts; lw exits 1:
+when the service starts; lw exits 1 (a port another process holds reads
+`bind: address already in use` instead):
 
 ```
-ERROR msg "Failed to initialize service" error "failed to start service pipelines: failed to start pipeline <name>: failed to start sink <id>: tcp sink bind <host>:<port>: listen tcp4 <host>:<port>: bind: address already in use"
+ERROR msg "Failed to initialize service" error "failed to start service pipelines: failed to start pipeline <name>: failed to start sink <id>: tcp sink bind <host>:<port>: listen tcp4 <host>:<port>: address already in use by another of lw's listeners"
 ```
 
 ## Timeouts
@@ -226,8 +227,8 @@ preamble, headers, and entry encoding.
   - `PROXY header: …` — malformed, too long, or incomplete after 10 s.
   - `PROXY header from a peer outside proxy_from` — at the first read, after
     the connection opened: list the proxy in `proxy_from`.
-- `acl: allow entry "...": IPv4, and the listener's host is IPv6` at startup,
-  or the reverse: each family's listener takes its own.
+- `acl.allow[0]: "...": IPv4, and the listener's host is IPv6` when the
+  configuration loads, or the reverse: each family's listener takes its own.
   Behind `proxy_from` or `trusted_proxies`, `allow` and `deny` take both;
   `proxy_from` its own.
 
@@ -299,8 +300,10 @@ preamble, headers, and entry encoding.
   `X-Forwarded-For`. With `Request refused by acl` (WARN once a minute) or
   none, the `acl` rules refuse the forwarded client (`acl_denied`).
 - `too many attempts` — the address failed or abandoned logins faster than one
-  per second beyond a burst of 10, or has 4 unfinished; it clears within seconds
-  once the failing peer stops. Peers behind one NAT, or one passthrough proxy
+  per second beyond a burst of 10, or has 4 unfinished, or its /48 has 256,
+  or the listener tracks 65,536 addresses
+  ([Throttling](security.md#throttling)); it clears within seconds once the
+  failing peer stops. Peers behind one NAT, or one passthrough proxy
   that sends no PROXY header, share the budget. `busy` — 4,096 logins being
   verified at once, or the listener is stopping; past 4,096 unanswered ones,
   the oldest is dropped instead.
@@ -321,22 +324,22 @@ preamble, headers, and entry encoding.
 
 **`401` on HTTP under `scram`**
 - An `http_chain` sink renews its token before it expires, so a `401` means
-  the listener reloaded (every reload revokes all tokens); the retry logs in
-  again.
+  the listener was rebuilt (`SIGHUP`, or an edit beyond its flows, revokes all
+  tokens); the retry logs in again.
 - Continuous `401` means the token never sticks: several LogWisp processes
   behind one address, a proxy that strips `Authorization`, or a
   `token_lifetime_ms` shorter than a request takes. A token used with `curl`
-  dies with every listener reload.
+  dies with every listener rebuild.
 - `403` is not the token: it is the `identity` binding, node binding or, in
   proxy mode, the proxy gate.
 
 **Behind an L4 proxy**
 - Every connection through the proxy fails, the listener logging the proxy's
-  address and `first record does not look like a TLS handshake` (the `tcp`
-  sink at DEBUG): the proxy sends a PROXY header (nginx `stream` with
-  `proxy_protocol on`, HAProxy `send-proxy`) to a listener without
-  `acl.proxy_protocol`. Set it, with the proxy in `proxy_from`: see
-  [PROXY protocol](security.md#proxy-protocol).
+  address and `first record does not look like a TLS handshake`
+  ([WARN once a minute](security.md#refusals)): the proxy sends a PROXY
+  header (nginx `stream` with `proxy_protocol on`, HAProxy `send-proxy`) to a
+  listener without `acl.proxy_protocol`. Set it, with the proxy in
+  `proxy_from`: see [PROXY protocol](security.md#proxy-protocol).
 - All peers share one throttling budget and logs name the proxy: it sends no
   PROXY header, so every `scram` peer arrives from its address. One client
   failing logins exhausts everyone's, and a fifth login while 4 are unfinished

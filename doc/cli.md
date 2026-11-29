@@ -120,8 +120,8 @@ The last `-c` wins; a missing or empty path is an error.
   default `100` and `1000`
 - `--logging.file.retention_hours`: a float, default `168`; `0` keeps files
 
-`--logging.console.target` is accepted but has no effect; the console
-destination is derived from `--logging.output`.
+`--logging.console.target` (`stdout`, `stderr` or `split`) is accepted but
+has no effect; the console destination is derived from `--logging.output`.
 
 ### Pipelines
 
@@ -141,7 +141,8 @@ keeps its [precedence](configuration.md#configuration-precedence).
   without `--sink` writes stdout with a console sink
 - stdin has one reader, so the whole configuration holds at most one console
   source: `pipelines[1].plugin_sources[console]: one console source may run,
-  and pipeline "a" has it`
+  and pipeline "a" has it, as lw has one standard input; give this pipeline
+  another source`
 
 A SPEC is `TYPE:key=value,...`, or `key=value,...` without a TYPE:
 
@@ -209,13 +210,14 @@ takes one. `lw preset NAME [--key value ...]` prints the pipeline a preset
 expands to, ready for a configuration file; its flags are the keys, spelled as
 in the SPEC (`--password_file`). `lw preset NAME -h` lists its keys and
 defaults, `lw preset -h` the presets. An unknown key fails and lists the valid
-ones; so does a key given no value in a SPEC (`users=`), as an unset shell
-variable leaves it, which would otherwise open what the line meant to close.
+ones. A key given no value in a SPEC (`users=`), as an unset shell variable
+leaves it, fails too, as it would otherwise open what the line meant to close.
 
 - `path`: a file, a directory (its files) or a glob, and this host decides
   which: an existing directory, or a path ending in `/`, is followed whole,
   any other path is a file name or glob in its directory; for a directory
-  not here, as in a `--dump` for another host, write `DIR/`. Without one, `serve` and `edge` read stdin
+  not here, as in a `--dump` for another host, write `DIR/`. Without one,
+  `serve` and `edge` read stdin
 - `from` (`end`, or `start`): where reading a file starts
 - `user`: one SCRAM user, an edge's login or a listener's only user in place
   of `users`; `password_file` holds its password and defaults to `/dev/tty`,
@@ -583,8 +585,9 @@ WebAssembly; `t` runs them under the screen and shows what flows.
   - It keeps 32 MiB of rows, each entry's message, fields and payload cut to
     16 KiB, and up to 4 MiB of entries waiting for the next redraw; past
     that they count as screen missed. It redraws at most every 100 ms while
-    entries flow, at once on a key, never when idle. A closed standard output or error fails the
-    write (logged) rather than end lw with the terminal raw.
+    entries flow, at once on a key, never when idle. A closed standard
+    output or error fails the write (logged) rather than end lw with the
+    terminal raw.
 - The screen draws on the controlling terminal: `lw -T > pipelines.toml` and
   `cmd | lw -T` keep standard input and output as data. lw never writes the
   file it starts from, but the shell empties a redirect's target before lw
@@ -595,7 +598,7 @@ WebAssembly; `t` runs them under the screen and shows what flows.
   background (bright white text, its grey for hints, a blue cursor bar that
   keeps each tint); none the terminal's own colors, the cursor row one
   reverse bar. A text console draws with CP437 glyphs, and a terminal outside
-  UTF-8 with ASCII.
+  UTF-8 with ASCII. `TERM=dumb` keeps the screen from starting (exit 1).
 
 ## `lw auth`
 
@@ -709,9 +712,11 @@ lw tls cert --ca-dir DIR --name NAME [--hosts NAME,...] [--server] [--client]
   - `--server` for a listener: `--hosts` lists the DNS names and IP addresses
     it carries, default `NAME`; `--host` is an alias. `--client` for a dialer
     presenting a certificate; one of the two is required, both may be given.
-  - `NAME` is the subject CN, the identity `auth.type = "mtls"` matches.
-  - Valid 397 days (the longest browsers accept), never past the CA. It prints
-    the certificate's `pin_sha256`.
+  - `NAME` is the subject CN, the identity `auth.type = "mtls"` matches, and
+    the files' name: not `ca`, no leading `.`, no `/` or `\`.
+  - Valid 397 days by default (the longest browsers accept), never past the
+    CA. It prints the certificate's `pin_sha256`.
+- `--days` takes 1 to 36500 for either.
 
 ```bash
 lw tls ca --dir /etc/logwisp/pki
