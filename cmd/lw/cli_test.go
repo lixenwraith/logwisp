@@ -394,6 +394,17 @@ func TestEveryPresetBuilds(t *testing.T) {
 	}
 }
 
+// A preset flag given no value is refused, as a SPEC key is: an unset
+// variable must not open what the line meant to close. A short is its long.
+func TestPresetCommandRefusesAKeyGivenNoValue(t *testing.T) {
+	if code, _, stderr := runCommand(t, "preset", "serve", "--users="); code != 2 || !strings.Contains(stderr, "users: is empty") {
+		t.Errorf("--users=: exit %d, %s", code, stderr)
+	}
+	if code, stdout, stderr := runCommand(t, "preset", "serve", "-u", "alice", "--tls", "self"); code != 0 || !strings.Contains(stdout, `username = "alice"`) {
+		t.Errorf("-u alice: exit %d, %s%s", code, stdout, stderr)
+	}
+}
+
 // --host, the earlier name of lw tls cert --hosts, still sets the hosts
 func TestTLSCertHostIsHosts(t *testing.T) {
 	dir := t.TempDir()
