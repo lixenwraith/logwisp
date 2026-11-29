@@ -54,32 +54,7 @@ reload_cmd="${name}_reload"
 # An existing logwisp_chdir keeps its owner: it may be a shared directory
 logwisp_prestart()
 {
-	logwisp_stop_earlier
 	[ -d "${logwisp_chdir}" ] || install -d -o "${lw_user}" -m 0750 "${logwisp_chdir}"
-}
-
-# An lw this script started before kept its pidfiles in /var/run/${name}, the
-# account's own directory, under a daemon(8) of the account. It is stopped as
-# the account, by pids read as digits alone: the account writes what it likes
-# there.
-logwisp_stop_earlier()
-{
-	local f pid junk tries
-	for f in "/var/run/${name}/daemon.pid" "/var/run/${name}/${name}.pid"; do
-		[ -f "${f}" ] && read pid junk < "${f}" || continue
-		case "${pid}" in
-		''|*[!0-9]*) ;;
-		*)
-			su -m "${lw_user}" -c "kill ${pid}" 2>/dev/null
-			tries=10
-			while [ ${tries} -gt 0 ] && su -m "${lw_user}" -c "kill -0 ${pid}" 2>/dev/null; do
-				sleep 1
-				tries=$((tries - 1))
-			done
-			;;
-		esac
-	done
-	rm -rf "/var/run/${name}"
 }
 
 # A crashing lw leaves daemon(8) running: status reports lw itself

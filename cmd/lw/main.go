@@ -185,10 +185,13 @@ func main() {
 				return
 			}
 		}
-		newSvc, newCfg, newStatusCancel, err := handleReload(ctx, next, svc, statusReporterCancel, nil)
+		newSvc, newCfg, newStatusCancel, err := handleReload(ctx, next, cfg, svc, statusReporterCancel, nil)
 		switch {
 		case err == nil:
 			svc, cfg, statusReporterCancel, builtIn = newSvc, newCfg, newStatusCancel, nextBuiltIn
+			done = svc.Done()
+		case errors.Is(err, errRestored):
+			svc, statusReporterCancel = newSvc, newStatusCancel
 			done = svc.Done()
 		case errors.Is(err, errServiceStopped):
 			done = nil // the stopped service's pipelines did not reach the end of input

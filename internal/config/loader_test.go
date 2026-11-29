@@ -30,6 +30,41 @@ func TestResolveConfigPath(t *testing.T) {
 	}
 }
 
+// A source or sink a file leaves unnamed runs under the id a spec, and the
+// screen, would give it
+func TestAFileNamesItsPartsAsSpecsDo(t *testing.T) {
+	isolateConfig(t)
+	testutil.WriteFile(t, "logwisp.toml", "[[pipelines]]\nname = \"p\"\n"+
+		"[[pipelines.plugin_sources]]\ntype = \"null\"\n"+
+		"[[pipelines.plugin_sinks]]\ntype = \"null\"\n[[pipelines.plugin_sinks]]\ntype = \"null\"\n")
+	m, err := Load(Args{File: "logwisp.toml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cfg, err := m.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Pipelines[0]
+	if ids := []string{p.PluginSources[0].ID, p.PluginSinks[0].ID, p.PluginSinks[1].ID}; !slices.Equal(ids, []string{"null", "null", "null_2"}) {
+		t.Fatalf("ids %q", ids)
+	}
+}
+
+// A file that does not parse says where, found or named, and is no access
+// refusal: the loader's kinds are not its words
+func TestAParseErrorReadsAsOne(t *testing.T) {
+	isolateConfig(t)
+	testutil.WriteFile(t, "logwisp.toml", "quiet = \"unterminated\n")
+	for _, args := range []Args{{}, {File: "logwisp.toml"}} {
+		_, err := Load(args)
+		if err == nil || !strings.Contains(err.Error(), "at line 1") || strings.Contains(err.Error(), "access") || strings.Contains(err.Error(), "owns") {
+			t.Errorf("%+v: %v", args, err)
+		}
+	}
+}
+
 // A file found without -c must be the user's own: another user may have put
 // it in a directory both can write. -c reads it whoever owns it.
 func TestFoundFileOfAnotherUserIsRefused(t *testing.T) {
@@ -53,7 +88,7 @@ func TestFoundFileOfAnotherUserIsRefused(t *testing.T) {
 
 func TestLoadPrecedenceAndDetachedSnapshots(t *testing.T) {
 	isolateConfig(t)
-	testutil.WriteFile(t, "selected.toml", "config_file = \"ignored.toml\"\n[logging]\nlevel = \"error\"\n")
+	testutil.WriteFile(t, "selected.toml", "[logging]\nlevel = \"error\"\n")
 	t.Setenv("LOGGING_LEVEL", "invalid-bare-variable")
 	t.Setenv("LOGWISP_LOGGING_LEVEL", "debug")
 	m, err := Load(Args{File: "selected.toml", Overrides: []string{"--logging.level=warn", "--quiet"}})
@@ -244,19 +279,14 @@ port = 9000
 }
 
 // A misspelled table path above a plugin's config drops that whole table, so
-// the file itself is checked too; only config_file, as documented, and the
-// switches earlier lw --dump output wrote are tolerated.
+// the file itself is checked too.
 func TestConfigFileRejectsUnknownKeys(t *testing.T) {
 	isolateConfig(t)
 	for key, body := range map[string]string{
 		"pipelines[0].plugin_sinks[0].confg": "[pipelines.plugin_sinks.confg.tls]\nenabled = true",
 		"logging.levle":                      "[logging]\nlevle = \"debug\"",
 	} {
-		testutil.WriteFile(t, "typo.toml", `config_file = "ignored.toml"
-check = false
-dump = false
-version = false
-[[pipelines]]
+		testutil.WriteFile(t, "typo.toml", `[[pipelines]]
 name = "typo"
 [[pipelines.plugin_sources]]
 id = "in"

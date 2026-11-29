@@ -209,8 +209,9 @@ func TestTheLogDirectoryReadsTildeAsHome(t *testing.T) {
 	}
 }
 
-// Control characters a peer puts in lw's own log come out escaped, in either
-// format, unless raw is asked for
+// Control characters a peer puts in lw's own log come out escaped: txt and
+// json escape what they quote under any policy, and only the raw format with
+// the raw policy writes them as they came
 func TestOwnLogEscapesControlCharactersUnlessRaw(t *testing.T) {
 	testLogger(t)
 	empty := filepath.Join(t.TempDir(), "empty.toml")
@@ -218,10 +219,15 @@ func TestOwnLogEscapesControlCharactersUnlessRaw(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		flag    string
+		flags   []string
 		escaped bool
-	}{{"--logging.format=txt", true}, {"--logging.format=json", true}, {"--logging.sanitization=raw", false}} {
-		cfg := loadTestConfig(t, empty, c.flag)
+	}{
+		{[]string{"--logging.format=txt"}, true},
+		{[]string{"--logging.format=json"}, true},
+		{[]string{"--logging.format=txt", "--logging.sanitization=raw"}, true},
+		{[]string{"--logging.format=raw", "--logging.sanitization=raw"}, false},
+	} {
+		cfg := loadTestConfig(t, empty, c.flags...)
 		cfg.Quiet = false
 		var out bytes.Buffer
 		if err := initializeLogger(cfg); err != nil {
@@ -235,7 +241,7 @@ func TestOwnLogEscapesControlCharactersUnlessRaw(t *testing.T) {
 		logger.Flush(time.Second)
 		logger.Shutdown()
 		if got := strings.TrimSuffix(out.String(), "\n"); strings.ContainsAny(got, "\x1b\x07\n") == c.escaped {
-			t.Errorf("%s: %q", c.flag, got)
+			t.Errorf("%s: %q", c.flags, got)
 		}
 	}
 }
@@ -385,6 +391,17 @@ func TestEveryPresetBuilds(t *testing.T) {
 		if code := checkConfig(loadTestConfig(t, empty, "--preset", sample)); code != 0 {
 			t.Errorf("%s: lw --check exit %d", sample, code)
 		}
+	}
+}
+
+// A preset flag given no value is refused, as a SPEC key is: an unset
+// variable must not open what the line meant to close. A short is its long.
+func TestPresetCommandRefusesAKeyGivenNoValue(t *testing.T) {
+	if code, _, stderr := runCommand(t, "preset", "serve", "--users="); code != 2 || !strings.Contains(stderr, "users: is empty") {
+		t.Errorf("--users=: exit %d, %s", code, stderr)
+	}
+	if code, stdout, stderr := runCommand(t, "preset", "serve", "-u", "alice", "--tls", "self"); code != 0 || !strings.Contains(stdout, `username = "alice"`) {
+		t.Errorf("-u alice: exit %d, %s%s", code, stdout, stderr)
 	}
 }
 

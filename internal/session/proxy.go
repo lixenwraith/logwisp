@@ -1,12 +1,11 @@
 package session
 
-// Proxy provides filtered access to session management for a specific plugin instance
+// Proxy is one plugin instance's view of the session manager: its own sessions alone
 type Proxy struct {
 	manager    *Manager
 	instanceID string
 }
 
-// NewProxy creates a session proxy for a specific plugin instance
 func NewProxy(manager *Manager, instanceID string) *Proxy {
 	return &Proxy{
 		manager:    manager,
@@ -14,16 +13,13 @@ func NewProxy(manager *Manager, instanceID string) *Proxy {
 	}
 }
 
-// CreateSession creates a new session scoped to this instance
 func (p *Proxy) CreateSession(remoteAddr string, metadata map[string]any) *Session {
 	if metadata == nil {
 		metadata = make(map[string]any)
 	}
 
-	// Add instance ID to metadata
 	metadata["instance_id"] = p.instanceID
 
-	// Create session with instance-scoped source
 	// Set identity before publishing the session to concurrent snapshot readers.
 	return p.manager.createSession(remoteAddr, p.instanceID, p.instanceID, metadata)
 }
@@ -46,20 +42,6 @@ func (p *Proxy) RemoveSession(sessionID string) bool {
 	return false
 }
 
-// GetActiveSessions returns all active sessions for this instance
-func (p *Proxy) GetActiveSessions() []*Session {
-	allSessions := p.manager.GetSessionsBySource(p.instanceID)
-
-	// Filter by instance ID
-	var filtered []*Session
-	for _, session := range allSessions {
-		if session.InstanceID == p.instanceID {
-			filtered = append(filtered, session)
-		}
-	}
-	return filtered
-}
-
 // UpdateActivity updates activity for a session if it belongs to this instance
 func (p *Proxy) UpdateActivity(sessionID string) bool {
 	session, exists := p.GetSession(sessionID)
@@ -69,7 +51,6 @@ func (p *Proxy) UpdateActivity(sessionID string) bool {
 	return exists
 }
 
-// GetInstanceID returns the instance ID this proxy is bound to
 func (p *Proxy) GetInstanceID() string {
 	return p.instanceID
 }

@@ -39,6 +39,7 @@ type screenRunner struct {
 	load config.Args
 	mu   sync.Mutex // svc, tap and log, which State reads from another goroutine
 	svc  *service.Service
+	cfg  *config.Config // what svc runs, which a failed rerun starts again
 	tap  *core.Tap
 	log  *core.Tap
 }
@@ -56,6 +57,7 @@ func (r *screenRunner) Start(specs []config.Spec, whole bool, ask tui.Ask) (*cor
 		case err != nil:
 			return r.tap, err
 		case patched:
+			r.cfg = cfg
 			return r.tap, nil
 		}
 	}
@@ -72,18 +74,21 @@ func (r *screenRunner) Start(specs []config.Spec, whole bool, ask tui.Ask) (*cor
 			core.ReleaseIdle()
 			return nil, placed(cfg, err)
 		}
-		r.set(svc, tap)
+		r.set(svc, cfg, tap)
 		return tap, nil
 	}
-	svc, _, _, err := handleReload(context.Background(), cfg, r.svc, nil, tap)
+	svc, _, _, err := handleReload(context.Background(), cfg, r.cfg, r.svc, nil, tap)
 	switch {
 	case errors.Is(err, errServiceStopped):
-		r.set(nil, nil)
+		r.set(nil, nil, nil)
 		return nil, placed(cfg, err)
+	case errors.Is(err, errRestored):
+		r.set(svc, r.cfg, tap)
+		return tap, placed(cfg, err)
 	case err != nil:
 		return r.tap, placed(cfg, err)
 	}
-	r.set(svc, tap)
+	r.set(svc, cfg, tap)
 	return tap, nil
 }
 
@@ -101,10 +106,10 @@ func placed(cfg *config.Config, err error) error {
 	return config.At(compose.Node{Role: part.Role, ID: part.ID}.Path(pi), err)
 }
 
-func (r *screenRunner) set(svc *service.Service, tap *core.Tap) {
+func (r *screenRunner) set(svc *service.Service, cfg *config.Config, tap *core.Tap) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.svc, r.tap = svc, tap
+	r.svc, r.cfg, r.tap = svc, cfg, tap
 }
 
 // Stop ends the run and gives up its listening sockets, which core.Listen
@@ -113,7 +118,7 @@ func (r *screenRunner) set(svc *service.Service, tap *core.Tap) {
 func (r *screenRunner) Stop() {
 	r.mu.Lock()
 	svc := r.svc
-	r.svc, r.tap = nil, nil
+	r.svc, r.cfg, r.tap = nil, nil, nil
 	r.mu.Unlock()
 	if svc != nil {
 		svc.Shutdown()

@@ -55,8 +55,8 @@ Top-level keys, each as type and default:
   [console sink](sinks.md#console).
 
 `--version`, `--check`, `--dump`, `--schema` and `--tui` are switches, not
-settings: a file's `version`, `check` or `dump` is ignored, and
-`LOGWISP_CHECK` and its like are refused as unknown variables.
+settings: a file key or `LOGWISP_` variable of their name (`check`,
+`LOGWISP_CHECK`) is refused as unknown.
 
 ## Application Logging
 
@@ -89,25 +89,25 @@ retention_hours   = 168.0
   standard error.
 
 `logging.file` takes the file sink's rules: `max_total_size_mb` is at least
-`max_size_mb`, and `lw --check` reports a name or a size its writer refuses.
+`max_size_mb`, no size or `retention_hours` is negative, and `lw --check`
+reports a name or a size its writer refuses.
 What that writer fails at while lw runs, a rotation or a full disk, goes to
 standard error, the first in a minute.
 
-`sanitization = "json"`, the default, escapes in either format the control
-characters a peer puts in an address, a name or an error; `raw` writes them as
-they came.
+`sanitization = "json"`, the default, escapes in every format the control
+characters a peer puts in an address, a name or an error. `txt` and `json`
+escape what they quote under any policy, so `raw` writes them as they came
+only in the `raw` format.
 
 `[logging.file]` applies only to the `file` and `all` modes. Its limits, and a
 floor of 10 MB free on the disk that no key changes, delete only lw's own
 files in `directory`, `NAME.log` and its rotations, so it can be shared. As
-for a [file sink](sinks.md#file), what lw creates of the path is `0750`, and
-lw does not start when every user can write `directory` or `NAME.log` is not
+for a [file sink](sinks.md#file), what lw creates of the path is `0750`, its
+files `0640`, and lw does not start when every user can write `directory` or `NAME.log` is not
 a regular file. The file is synced to disk once a second at most, and only
 after a write.
 `retention_hours = 0` keeps files. The `stdout`, `split` and `all` modes mix
-the log into a console sink's stdout. `[logging.console].target` is validated
-(`stdout`, `stderr`, `split`) but not applied: `logging.output` chooses the
-console.
+the log into a console sink's stdout.
 
 ## Pipeline Configuration
 
@@ -153,12 +153,11 @@ port = 8080
 Every source and sink is a plugin instance with three keys:
 
 - `id`: instance identifier, unique among the pipeline's sources, and among
-  its sinks; appears in logs and stats. Left out, it is empty.
+  its sinks; appears in logs and stats. Left out, it is the type, then
+  `TYPE_2` and on, as on the command line.
 - `type`: registered plugin type.
 - `config`: plugin-specific table; see [Sources](sources.md) and
   [Sinks](sinks.md).
-
-`config_file` on a source or sink is accepted and ignored.
 
 ### Flow stages
 
@@ -194,9 +193,8 @@ Options, each as type and default:
 - `include_timestamp` (bool, `false`): `false` writes the level only, no
   timestamp; the `raw` format shows neither.
 - `include_stats` (bool, `false`): add `type = "heartbeat"`, `beat_count` and,
-  from the second beat, the measured `interval_ms` as fields.
-- `format` (string, `txt`): `txt`, `json` or `raw`, kept for older files:
-  heartbeats go through the flow's `format`.
+  from the second beat, the measured `interval_ms` as fields. Heartbeats go
+  through the flow's `format`.
 
 Heartbeats are ordinary entries with source `heartbeat` and level `INFO`. They
 are generated after the flow's filter and rate-limit stages, so filters do not
@@ -227,7 +225,7 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
 - Pipeline flags and variables come first, alone: their syntax and keys
   (`--rate-limit: unknown key "polcy"`).
 - Settings: the `color` enum and the `logging` ones (`output`, `level`,
-  `format`, `sanitization`, `console.target`).
+  `format`, `sanitization`).
 - Pipelines: at least one; names set and unique; a source and a sink each;
   ids unique among a pipeline's sources and among its sinks; one `console`
   source in the whole configuration.
@@ -252,8 +250,7 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
   at a reload: every key the schema does not declare outside a plugin's
   `config` is refused, a line each (`config file "…": unknown key
   "pipelines[0].plugin_sinks[0].confg"`), since a misspelled table path would
-  drop the whole table it heads. A top-level `config_file`, `version`, `check`
-  or `dump` is ignored.
+  drop the whole table it heads.
 - Files a plugin names (certificates, keys, CA files, credentials, password
   files) are read when it is built: at start, at reload and by `lw --check`.
   Those failures name the pipeline and plugin.
@@ -279,10 +276,11 @@ Reload builds a new service from a detached snapshot of the configuration,
 validated again, and shuts the old one down only if that succeeds: parse,
 validation and construction errors leave the running service intact, as does
 a file left without `[[pipelines]]` (emptied, or cut short while written),
-which at startup would run the built-in pipe. A
-listener on a new address that fails to bind does so after the old service has
-stopped and can leave lw without working pipelines; correct the file, or put
-back the one that ran, and the watch or a signal rebuilds.
+which at startup would run the built-in pipe. A listener on a new address that
+fails to bind does so after the old service has stopped: lw then builds and
+starts the configuration that ran, logging `previous configuration restored`,
+and runs nothing only when that fails too, until the watch or a signal
+rebuilds a corrected file.
 
 Watch errors (deletion, permission changes, timeout) are logged without
 rebuilding. Queued changes are combined, and while a service runs, unchanged
