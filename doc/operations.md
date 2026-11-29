@@ -97,9 +97,9 @@ Standard input survives a reload: one reader serves the process, so the new
 console source continues where the old one stopped, and no line is read twice.
 
 Plan reloads on a busy relay as you would a restart: a listener on a new
-address that fails to bind does so after the old service stopped, leaving lw
-without working pipelines until a corrected configuration reloads
-([Hot Reload](configuration.md#hot-reload)).
+address that fails to bind does so after the old service stopped, and lw
+starts the previous configuration again, rebuilt, its clients disconnected
+and its files read again per `from` ([Hot Reload](configuration.md#hot-reload)).
 
 ### Checking a configuration
 

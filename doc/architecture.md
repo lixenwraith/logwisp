@@ -261,7 +261,9 @@ they are all that changed, and rebuilds otherwise:
 3. Otherwise build a **new** service from it. If construction fails, the old
    service keeps running untouched.
 4. Shut the old service down, start the new one, and restart the status
-   reporter if it is enabled.
+   reporter if it is enabled. If the new one fails to start, as on a port
+   another process holds, the old configuration is built and started again on
+   the sockets `core.Listen` kept; nothing runs only when that fails too.
 
 A swapped flow continues the totals of the one it replaces (`Flow.Continue`),
 so the pipeline's `total_processed` and `total_filtered` go on; the new rate

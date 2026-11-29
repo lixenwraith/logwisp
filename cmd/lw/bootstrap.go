@@ -57,13 +57,17 @@ func bootstrapInitial(ctx context.Context, cfg *config.Config) (*service.Service
 	return svc, statusCancel, nil
 }
 
-// errServiceStopped is a reload that failed after the old service stopped:
-// no pipeline runs until a later reload succeeds.
-var errServiceStopped = errors.New("old service stopped, new one failed to start")
+// A reload whose new service failed to start after the old one stopped runs
+// oldCfg again, rebuilt (errRestored); when that fails too, nothing runs until
+// a later reload succeeds (errServiceStopped)
+var (
+	errRestored       = errors.New("new service failed to start; the previous configuration runs again")
+	errServiceStopped = errors.New("old service stopped, new one failed to start")
+)
 
-// handleReload orchestrates the entire hot-reload process including status
-// reporter lifecycle; tap is the screen's, nil for none
-func handleReload(ctx context.Context, newCfg *config.Config, oldSvc *service.Service, statusCancel context.CancelFunc, tap *core.Tap) (*service.Service, *config.Config, context.CancelFunc, error) {
+// handleReload replaces oldSvc, which runs oldCfg, by newCfg's service, with
+// the status reporter; tap is the screen's, nil for none
+func handleReload(ctx context.Context, newCfg, oldCfg *config.Config, oldSvc *service.Service, statusCancel context.CancelFunc, tap *core.Tap) (*service.Service, *config.Config, context.CancelFunc, error) {
 	logger.Info("msg", "Starting configuration hot reload")
 
 	if err := config.ValidateConfig(newCfg); err != nil {
@@ -92,6 +96,10 @@ func handleReload(ctx context.Context, newCfg *config.Config, oldSvc *service.Se
 	defer core.ReleaseIdle()
 	if err := newService.Start(); err != nil {
 		newService.Shutdown()
+		if svc, cancel := restart(ctx, oldCfg, tap); svc != nil {
+			logger.Error("msg", "Failed to start new service pipelines after reload, previous configuration restored", "error", err)
+			return svc, oldCfg, cancel, fmt.Errorf("%w: %w", errRestored, err)
+		}
 		logger.Error("msg", "Failed to start new service pipelines after reload. The application may be in a non-functional state.", "error", err)
 		return nil, nil, nil, fmt.Errorf("%w: %w", errServiceStopped, err)
 	}
@@ -103,6 +111,28 @@ func handleReload(ctx context.Context, newCfg *config.Config, oldSvc *service.Se
 
 	logger.Info("msg", "Configuration hot reload completed successfully")
 	return newService, newCfg, newStatusCancel, nil
+}
+
+// restart builds and starts cfg's service again, with its status reporter,
+// on the sockets core.Listen still holds; nil when there is no cfg, or it no
+// longer builds or starts
+func restart(ctx context.Context, cfg *config.Config, tap *core.Tap) (*service.Service, context.CancelFunc) {
+	if cfg == nil {
+		return nil, nil
+	}
+	svc, err := bootstrapService(ctx, cfg, tap)
+	if err != nil {
+		return nil, nil
+	}
+	if err := svc.Start(); err != nil {
+		svc.Shutdown()
+		return nil, nil
+	}
+	var cancel context.CancelFunc
+	if cfg.StatusReporter {
+		cancel = startStatusReporter(ctx, svc)
+	}
+	return svc, cancel
 }
 
 // bootstrapService builds the service and its pipelines, which offer what

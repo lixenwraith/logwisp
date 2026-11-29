@@ -848,8 +848,9 @@ Reread the configuration file, certificates and credentials, and rebuild
 every pipeline, even for an edit of flows alone, which a watched reload swaps
 in place.
 An invalid configuration leaves the running service untouched; one that builds
-but fails to start, as on a port another process holds, leaves nothing running
-until a later reload succeeds.
+but fails to start, as on a port another process holds, starts the previous
+configuration again, rebuilt, and only when that fails too leaves nothing
+running until a later reload succeeds.
 Before the service runs,
 .Dv SIGHUP
 is ignored, as under

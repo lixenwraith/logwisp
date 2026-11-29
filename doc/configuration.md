@@ -276,10 +276,11 @@ Reload builds a new service from a detached snapshot of the configuration,
 validated again, and shuts the old one down only if that succeeds: parse,
 validation and construction errors leave the running service intact, as does
 a file left without `[[pipelines]]` (emptied, or cut short while written),
-which at startup would run the built-in pipe. A
-listener on a new address that fails to bind does so after the old service has
-stopped and can leave lw without working pipelines; correct the file, or put
-back the one that ran, and the watch or a signal rebuilds.
+which at startup would run the built-in pipe. A listener on a new address that
+fails to bind does so after the old service has stopped: lw then builds and
+starts the configuration that ran, logging `previous configuration restored`,
+and runs nothing only when that fails too, until the watch or a signal
+rebuilds a corrected file.
 
 Watch errors (deletion, permission changes, timeout) are logged without
 rebuilding. Queued changes are combined, and while a service runs, unchanged
