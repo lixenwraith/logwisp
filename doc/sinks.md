@@ -477,9 +477,9 @@ Options, each as type and default:
   closes and what is left is lost.
 - A source never writes once a link is up, so the sink watches each link: a
   line from the source is a refusal (a sink without `scram` facing a `scram`
-  source), logged at WARN as `Chain link refused`; EOF closes the link at
-  once, so no entry is written into it and lost: the next write fails and
-  goes on a new link.
+  source), logged at WARN as `Chain link refused`; EOF ends the link at once,
+  and the next entry goes on a new one, dialled without a wait when the link
+  outlived `backoff_min_ms`, as one a source's idle timeout closes did.
 - Because delivery blocks the sink's run loop during an outage, back-pressure
   surfaces as a full input queue and is counted by the pipeline as
   `total_dropped_by_sink`.
