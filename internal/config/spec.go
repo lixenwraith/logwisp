@@ -598,3 +598,27 @@ func FreeID(typ string, taken []string) string {
 	}
 	return typ
 }
+
+// NameParts gives the sources and sinks p left unnamed the ids their specs
+// would get, so a file names them as the command line does
+func NameParts(p *PipelineConfig) {
+	name(len(p.PluginSources), func(j int) *string { return &p.PluginSources[j].ID },
+		func(j int) string { return p.PluginSources[j].Type })
+	name(len(p.PluginSinks), func(j int) *string { return &p.PluginSinks[j].ID },
+		func(j int) string { return p.PluginSinks[j].Type })
+}
+
+func name(n int, id func(int) *string, typ func(int) string) {
+	var taken []string
+	for j := range n {
+		if *id(j) != "" {
+			taken = append(taken, *id(j))
+		}
+	}
+	for j := range n {
+		if *id(j) == "" {
+			*id(j) = FreeID(typ(j), taken)
+			taken = append(taken, *id(j))
+		}
+	}
+}

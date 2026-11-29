@@ -30,6 +30,28 @@ func TestResolveConfigPath(t *testing.T) {
 	}
 }
 
+// A source or sink a file leaves unnamed runs under the id a spec, and the
+// screen, would give it
+func TestAFileNamesItsPartsAsSpecsDo(t *testing.T) {
+	isolateConfig(t)
+	testutil.WriteFile(t, "logwisp.toml", "[[pipelines]]\nname = \"p\"\n"+
+		"[[pipelines.plugin_sources]]\ntype = \"null\"\n"+
+		"[[pipelines.plugin_sinks]]\ntype = \"null\"\n[[pipelines.plugin_sinks]]\ntype = \"null\"\n")
+	m, err := Load(Args{File: "logwisp.toml"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cfg, err := m.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Pipelines[0]
+	if ids := []string{p.PluginSources[0].ID, p.PluginSinks[0].ID, p.PluginSinks[1].ID}; !slices.Equal(ids, []string{"null", "null", "null_2"}) {
+		t.Fatalf("ids %q", ids)
+	}
+}
+
 // A file that does not parse says where, found or named, and is no access
 // refusal: the loader's kinds are not its words
 func TestAParseErrorReadsAsOne(t *testing.T) {

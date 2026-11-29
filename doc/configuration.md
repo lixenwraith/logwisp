@@ -153,7 +153,8 @@ port = 8080
 Every source and sink is a plugin instance with three keys:
 
 - `id`: instance identifier, unique among the pipeline's sources, and among
-  its sinks; appears in logs and stats. Left out, it is empty.
+  its sinks; appears in logs and stats. Left out, it is the type, then
+  `TYPE_2` and on, as on the command line.
 - `type`: registered plugin type.
 - `config`: plugin-specific table; see [Sources](sources.md) and
   [Sinks](sinks.md).

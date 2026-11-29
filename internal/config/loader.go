@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/lixenwraith/logwisp/internal/core"
@@ -76,6 +77,7 @@ func Load(args Args) (*Manager, error) {
 		WithTypedValidator(func(cfg *Config) error {
 			effective := *cfg // the builder keeps cfg; only the copy is replaced
 			if invalid = m.usePipelines(&effective); invalid == nil {
+				nameParts(&effective)
 				invalid = ValidateConfig(&effective)
 			}
 			return invalid
@@ -152,6 +154,7 @@ func (m *Manager) Snapshot() (*Config, error) {
 	if err := m.usePipelines(cfg); err != nil {
 		return nil, err
 	}
+	nameParts(cfg)
 	// The top-level color is each console sink's default; the maps are fresh
 	for _, p := range cfg.Pipelines {
 		for i, s := range p.PluginSinks {
@@ -185,6 +188,17 @@ func Uninherit(pipelines []PipelineConfig, color string) {
 }
 
 // usePipelines replaces the file's or default pipelines with the spec ones.
+// nameParts names cfg's unnamed sources and sinks in copies of its lists, so
+// the loader's own value keeps what the file said
+func nameParts(cfg *Config) {
+	cfg.Pipelines = slices.Clone(cfg.Pipelines)
+	for i := range cfg.Pipelines {
+		p := &cfg.Pipelines[i]
+		p.PluginSources, p.PluginSinks = slices.Clone(p.PluginSources), slices.Clone(p.PluginSinks)
+		NameParts(p)
+	}
+}
+
 func (m *Manager) usePipelines(cfg *Config) error {
 	if len(m.specs) == 0 {
 		return nil
