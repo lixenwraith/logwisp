@@ -30,6 +30,19 @@ func TestResolveConfigPath(t *testing.T) {
 	}
 }
 
+// A file that does not parse says where, found or named, and is no access
+// refusal: the loader's kinds are not its words
+func TestAParseErrorReadsAsOne(t *testing.T) {
+	isolateConfig(t)
+	testutil.WriteFile(t, "logwisp.toml", "quiet = \"unterminated\n")
+	for _, args := range []Args{{}, {File: "logwisp.toml"}} {
+		_, err := Load(args)
+		if err == nil || !strings.Contains(err.Error(), "at line 1") || strings.Contains(err.Error(), "access") || strings.Contains(err.Error(), "owns") {
+			t.Errorf("%+v: %v", args, err)
+		}
+	}
+}
+
 // A file found without -c must be the user's own: another user may have put
 // it in a directory both can write. -c reads it whoever owns it.
 func TestFoundFileOfAnotherUserIsRefused(t *testing.T) {

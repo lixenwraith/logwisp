@@ -92,8 +92,12 @@ func Load(args Args) (*Manager, error) {
 		switch {
 		case invalid != nil:
 			return nil, fmt.Errorf("invalid configuration:\n%w", invalid)
-		case !isExplicit && errors.Is(err, lconfig.ErrFileAccess):
-			return nil, fmt.Errorf("config file %q, found without -c: %w; -c reads a file another user owns", configPath, err)
+		case errors.Is(err, lconfig.ErrFileAccess):
+			// The library's own refusal of a discovered file another user owns
+			if !isExplicit && strings.Contains(fileError{err}.Error(), "not owned by current user") {
+				return nil, fmt.Errorf("config file %q, found without -c: %w; -c reads a file another user owns", configPath, fileError{err})
+			}
+			return nil, fmt.Errorf("config file %q: %w", configPath, fileError{err})
 		case !errors.Is(err, lconfig.ErrConfigNotFound):
 			return nil, fmt.Errorf("failed to load or validate config: %w", err)
 		}
@@ -105,6 +109,28 @@ func Load(args Args) (*Manager, error) {
 	m.read = err == nil
 	m.config = cfg
 	return m, nil
+}
+
+// fileError reads as a file's failure in lixenwraith/config's own words,
+// without the kinds it joins in, which name a parse error "file access denied"
+type fileError struct{ err error }
+
+func (f fileError) Unwrap() error { return f.err }
+
+func (f fileError) Error() string {
+	var words []string
+	var walk func(error)
+	walk = func(e error) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, each := range joined.Unwrap() {
+				walk(each)
+			}
+		} else if e != lconfig.ErrFileAccess && e != lconfig.ErrDecode {
+			words = append(words, e.Error())
+		}
+	}
+	walk(f.err)
+	return strings.Join(words, "; ")
 }
 
 // BuiltIn reports whether the pipelines are lw's built-in pipe: no file, flag
@@ -176,7 +202,7 @@ func (m *Manager) Reload() (*Config, error) {
 	// its removal is one: the loader would keep the removed file's values.
 	err := m.config.LoadFile(m.path)
 	if err != nil && (m.explicit || m.read || !errors.Is(err, ErrConfigNotFound)) {
-		return nil, fmt.Errorf("reload %q: %w", m.path, err)
+		return nil, fmt.Errorf("reload %q: %w", m.path, fileError{err})
 	}
 	m.read = m.read || err == nil
 	return m.Snapshot()
