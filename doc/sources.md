@@ -5,11 +5,13 @@ as a `[[pipelines.plugin_sources]]` entry with an `id`, a `type`, and a
 type-specific `config` table. Registered types: `file`, `console`, `random`,
 `null`, `tcp_chain`, `http_chain`.
 
-Publication is non-blocking for every source but `console` and `file`: a full
-subscriber channel drops the entry and counts it in `dropped_entries`. That
-channel holds `buffer_size` entries, or 1000 on a source without that option.
-The `console` and `file` sources wait instead, as what they read can be read
-later: a full pipeline slows the reading and loses no line.
+Publication is non-blocking for the `random` source: a full subscriber
+channel drops the entry and counts it in `dropped_entries`. That channel holds
+`buffer_size` entries, or 1000 on a source without that option. The others
+hold back instead: `console` and `file` read later, `tcp_chain` stops reading
+a link, so TCP stalls the sink, which holds its line, and `http_chain`
+refuses a batch it has no room for with a `503` the sink retries. A full
+pipeline loses no entry at them; the edge counts what it cannot hold.
 
 ---
 
@@ -326,6 +328,8 @@ and a `credentials_file`, or one `username` with its `password_file`, and
 - A malformed entry line increments `parse_errors` and is skipped; the
   connection survives. A line over 1 MiB is a protocol violation and terminates
   the connection.
+- A full pipeline stops the reading of each link until there is room; only
+  a stop drops what a link still holds (`dropped_entries`).
 
 **Statistics**: `host`, `port`, `tls`, `active_connections`, `rejected_conns`,
 `parse_errors`, `tls_handshake_errors`, `trust_node`, and the
@@ -401,9 +405,12 @@ Options, each as type and default:
   sink drops such a batch (`dropped_batches`) rather than retry it. A malformed
   *line* inside an otherwise clean transfer is skipped and counted in
   `parse_errors`.
+- A batch the pipeline cannot take whole gets `503`, publishing nothing, and
+  the sink retries it, logged as `Batch refused: the pipeline is full` and
+  counted in `rejected_requests`; one with more entries than `buffer_size` is
+  taken as it fits, the rest counted in `dropped_entries`.
 - Success is `204 No Content` with `X-Logwisp-Accepted` set to the number of
-  entries decoded, those a full pipeline then drops (`dropped_entries`)
-  included. A batch still in flight when the source stops, past its
+  entries decoded. A batch still in flight when the source stops, past its
   2 s shutdown bound, gets `503`, which the sink retries.
 - Sessions are cached per remote host + authenticated identity, and recreated
   after idle expiry: two identities sharing an address never share one.

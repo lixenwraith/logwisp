@@ -94,9 +94,11 @@ instance of a single type fails, naming both pipelines.
 
 1. **Source** produces a `core.LogEntry` and publishes it to every subscriber
    channel it has handed out; the pipeline subscribes before the source
-   starts. Publication is non-blocking: a full subscriber channel increments
-   the source's `dropped_entries` counter. The console and file sources wait
-   instead, since stdin and files can simply be read later.
+   starts. Publication is non-blocking for the random source: a full
+   subscriber channel increments its `dropped_entries` counter. The others
+   hold back: the console and file sources read later, the `tcp_chain` source
+   stops reading a link and the `http_chain` source refuses a batch with a
+   retryable `503`, so the edge holds what the relay cannot take.
 2. **Flow** applies, in order: rate limit → filter chain → formatter. A rate
    limit or filter drop, or a format failure, ends the entry's life and
    increments `flow.total_dropped`, a filter's also `flow.total_filtered`.
@@ -138,7 +140,8 @@ The drop policy is not configurable: **never block**, except where waiting
 loses nothing. Each stage drops and counts instead of waiting:
 
 - Source → subscriber: a full channel drops the entry; source
-  `dropped_entries`. The console and file sources wait instead and read later.
+  `dropped_entries`. Every source but random waits instead, or, as
+  `http_chain`, refuses a batch for its sink to retry.
 - Flow: the rate limiter, a filter rejection or a format failure drops it;
   `flow.total_dropped`.
 - Pipeline → sink: a full sink input drops it for that sink only; the sink's

@@ -74,6 +74,37 @@ func TestBatchIsPublishedWholeOrNotAtAll(t *testing.T) {
 	}
 }
 
+// A batch the pipeline cannot take whole gets 503, which the sink retries,
+// and publishes nothing: no entry is acknowledged that a full queue dropped
+func TestABatchThePipelineCannotTakeIsRefusedWhole(t *testing.T) {
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	created, err := NewHTTPChainSourcePlugin("in", map[string]any{"host": "127.0.0.1", "port": int64(1), "buffer_size": int64(4)},
+		log.NewLogger(), session.NewProxy(manager, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := created.(*HTTPChainSource)
+	entries := src.Subscribe()
+	post := func(n int) int {
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(strings.Repeat(`{"msg":"m"}`+"\n", n)))
+		req.Header.Set(chain.HeaderProtocol, strconv.Itoa(chain.ProtocolVersion))
+		rec := httptest.NewRecorder()
+		src.handleIngest(rec, req)
+		return rec.Code
+	}
+	if code := post(3); code != http.StatusNoContent || len(entries) != 3 {
+		t.Fatalf("first batch: %d, %d queued", code, len(entries))
+	}
+	if code := post(2); code != http.StatusServiceUnavailable || len(entries) != 3 {
+		t.Fatalf("a batch with no room: %d, %d queued", code, len(entries))
+	}
+	<-entries
+	if code := post(2); code != http.StatusNoContent || len(entries) != 4 || src.droppedEntries.Load() != 0 {
+		t.Fatalf("once there is room: %d, %d queued, %d dropped", code, len(entries), src.droppedEntries.Load())
+	}
+}
+
 // The bodies being read are bounded together, 64 of max_body_bytes: a batch
 // past the bound gets 503 while the others are held, and those arrive whole
 func TestBodiesInFlightAreBoundedTogether(t *testing.T) {
