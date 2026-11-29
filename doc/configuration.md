@@ -50,11 +50,13 @@ Top-level keys, each as type and default:
 - `auto_reload` (bool, `false`): watch the config file and reload pipelines on
   change.
 - `color` (string, `"auto"`): stamps, levels, sources and fields in color on
-  console sinks, which may set their own: `"auto"` (a terminal, `NO_COLOR` empty or unset, `TERM` not
-  `dumb`), `"always"` or `"never"`; see the [console sink](sinks.md#console).
+  console sinks, which may set their own: `"auto"` (a terminal, `NO_COLOR`
+  empty or unset, `TERM` not `dumb`), `"always"` or `"never"`; see the
+  [console sink](sinks.md#console).
 
 `--version`, `--check`, `--dump`, `--schema` and `--tui` are switches, not
-settings; the matching variables are ignored.
+settings: a file's `version`, `check` or `dump` is ignored, and
+`LOGWISP_CHECK` and its like are refused as unknown variables.
 
 ## Application Logging
 
@@ -151,7 +153,7 @@ port = 8080
 Every source and sink is a plugin instance with three keys:
 
 - `id`: instance identifier, unique among the pipeline's sources, and among
-  its sinks; appears in logs and stats.
+  its sinks; appears in logs and stats. Left out, it is empty.
 - `type`: registered plugin type.
 - `config`: plugin-specific table; see [Sources](sources.md) and
   [Sinks](sinks.md).
@@ -223,7 +225,7 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
 ```
 
 - Pipeline flags and variables come first, alone: their syntax and keys
-  (`--rate-limit entries_per_second=1,polcy=drop: unknown key "polcy"`).
+  (`--rate-limit: unknown key "polcy"`).
 - Settings: the `color` enum and the `logging` ones (`output`, `level`,
   `format`, `sanitization`, `console.target`).
 - Pipelines: at least one; names set and unique; a source and a sink each;
@@ -247,8 +249,8 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
   block naming peers or credentials with `type` `none` or unset is refused
   ([Security](security.md#validation-1)).
 - The file itself, after the rest at start and by `lw --check` but before it
-  at a reload: the first key the schema does not declare outside a plugin's
-  `config` is refused (`config file "…": unknown key
+  at a reload: every key the schema does not declare outside a plugin's
+  `config` is refused, a line each (`config file "…": unknown key
   "pipelines[0].plugin_sinks[0].confg"`), since a misspelled table path would
   drop the whole table it heads. A top-level `config_file`, `version`, `check`
   or `dump` is ignored.
@@ -275,15 +277,17 @@ run without the file.
 
 Reload builds a new service from a detached snapshot of the configuration,
 validated again, and shuts the old one down only if that succeeds: parse,
-validation and construction errors leave the running service intact. A
+validation and construction errors leave the running service intact, as does
+a file left without `[[pipelines]]` (emptied, or cut short while written),
+which at startup would run the built-in pipe. A
 listener on a new address that fails to bind does so after the old service has
 stopped and can leave lw without working pipelines; correct the file, or put
 back the one that ran, and the watch or a signal rebuilds.
 
 Watch errors (deletion, permission changes, timeout) are logged without
 rebuilding. Queued changes are combined, and while a service runs, unchanged
-pipelines and status settings do not trigger another rebuild. Removed file keys fall back to the
-remaining sources on the next successful load.
+pipelines and status settings do not trigger another rebuild. Removed file
+keys fall back to the remaining sources on the next successful load.
 
 - Reloaded: pipelines, sources, sinks, flow stages, `status_reporter`, `color`
 - Not reloaded: `logging.*` (applied once at startup), `quiet`, `auto_reload`

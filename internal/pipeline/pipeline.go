@@ -1,9 +1,8 @@
 // Package pipeline runs one pipeline: its sources through the flow to its
-// sinks, each plugin made by the factory its type registered. Sinks start
-// before the sources and stop after them, so entries in flight arrive; a full
-// sink drops its event unless it declares core.CapBackpressure, and each
-// sink's drops are counted apart. A tap gives a viewer a copy of what the
-// flow decides; SetFlow swaps the flow in place.
+// sinks, each plugin made by its type's registered factory. Sinks start before
+// the sources and stop after them, so entries in flight arrive; a full sink
+// drops its event, counted per sink, unless it declares core.CapBackpressure.
+// A tap copies what the flow decides to a viewer; SetFlow swaps the flow live.
 package pipeline
 
 import (
@@ -25,7 +24,6 @@ import (
 	"github.com/lixenwraith/log"
 )
 
-// Pipeline manages the flow of data from sources, through filters, to sinks
 type Pipeline struct {
 	Config *config.PipelineConfig
 

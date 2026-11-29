@@ -43,8 +43,8 @@ func Key(addr netip.Addr) Client {
 	if !addr.IsLinkLocalUnicast() {
 		return Client{key: key, net: netip.PrefixFrom(addr, 48).Masked()}
 	}
-	// Only a link-local peer's zone names a link here, an interface name under
-	// IFNAMSIZ (16) bytes; another comes in a forwarded hop's text, sized at will
+	// Only a socket peer's zone reaches here, an interface of this host named
+	// under IFNAMSIZ (16) bytes: forwarded hops and PROXY headers carry none
 	if zone := addr.Zone(); zone != "" && len(zone) < 16 {
 		key += "%" + zone
 	}
