@@ -20,7 +20,12 @@ import (
 // SessionCookie carries a browser's token in proxy mode
 const SessionCookie = "logwisp_session"
 
-const maxRevoked = 65536 // logged-out tokens remembered until they expire
+// Logged-out tokens remembered until they expire, a sixteenth for each user:
+// one account's logins, which a success refunds, cannot take the whole list
+const (
+	maxRevoked = 65536
+	userShare  = maxRevoked / 16
+)
 
 // proxyMode is an http sink behind TLS-terminating reverse proxies: only they
 // may connect, X-Forwarded-For names the client, logins are unbound (logwisp
@@ -29,8 +34,14 @@ type proxyMode struct {
 	trusted   []netip.Prefix
 	plaintext bool // no tls on the hop from the proxies
 	mu        sync.Mutex
-	revoked   map[[32]byte]time.Time
-	firstOut  time.Time // no revoked token expires before; a full list is not rescanned until then
+	revoked   map[[32]byte]revocation
+	byUser    map[string]int // revoked tokens a user holds
+	firstOut  time.Time      // no revoked token expires before; a full list is not rescanned until then
+}
+
+type revocation struct {
+	until time.Time
+	user  string
 }
 
 func parseProxies(entries []string) (*proxyMode, error) {
@@ -103,7 +114,7 @@ func (m *proxyMode) client(peer string, h http.Header) (netip.Addr, error) {
 	return client, nil
 }
 
-func (m *proxyMode) revoke(token string, until time.Time) bool {
+func (m *proxyMode) revoke(token, user string, until time.Time) bool {
 	key := sha256.Sum256([]byte(token))
 	now := time.Now()
 	m.mu.Lock()
@@ -112,22 +123,27 @@ func (m *proxyMode) revoke(token string, until time.Time) bool {
 		return true // a repeated logout: the token needs no room, or a scan
 	}
 	if m.revoked == nil {
-		m.revoked = make(map[[32]byte]time.Time)
+		m.revoked, m.byUser = make(map[[32]byte]revocation), make(map[string]int)
 	}
-	if len(m.revoked) >= maxRevoked && now.After(m.firstOut) {
+	full := func() bool { return len(m.revoked) >= maxRevoked || m.byUser[user] >= userShare }
+	if full() && now.After(m.firstOut) {
 		m.firstOut = until
-		for k, expiry := range m.revoked {
-			if now.After(expiry) {
+		for k, r := range m.revoked {
+			if now.After(r.until) {
 				delete(m.revoked, k)
-			} else if expiry.Before(m.firstOut) {
-				m.firstOut = expiry
+				if m.byUser[r.user]--; m.byUser[r.user] == 0 {
+					delete(m.byUser, r.user)
+				}
+			} else if r.until.Before(m.firstOut) {
+				m.firstOut = r.until
 			}
 		}
 	}
-	if len(m.revoked) >= maxRevoked {
+	if full() {
 		return false
 	}
-	m.revoked[key] = until
+	m.revoked[key] = revocation{until, user}
+	m.byUser[user]++
 	if until.Before(m.firstOut) {
 		m.firstOut = until
 	}
@@ -204,13 +220,14 @@ func (p *Policy) logout(w http.ResponseWriter, r *http.Request) error {
 	l := p.listener
 	http.SetCookie(w, sessionCookie("", -1))
 	token, err := p.presentedToken(r)
+	var user string
 	if err == nil {
-		_, _, err = l.tokens.ValidateToken(token)
+		user, _, err = l.tokens.ValidateToken(token)
 	}
-	if err == nil && !l.proxy.revoke(token, time.Now().Add(l.lifetime)) {
+	if err == nil && !l.proxy.revoke(token, user, time.Now().Add(l.lifetime)) {
 		l.busy.Add(1)
 		writeJSON(w, http.StatusServiceUnavailable, authStep{Error: "busy"})
-		return errors.New("auth: logout revocation list is full; the token stays valid until it expires")
+		return fmt.Errorf("auth: logout revocation list full for %q; the token stays valid until it expires", user)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

@@ -908,8 +908,8 @@ location /logs/ {
   page of the site, beside the site's own Basic auth too, and `lw auth token
   --unbound` keeps working. `POST /auth` with `{"logout": true}` clears the
   cookie and revokes the token until it expires; with 65,536 logged-out
-  tokens remembered it answers `busy` (`503`, counting `auth_busy`) and the
-  token lives out its lifetime. `/auth` takes only
+  tokens remembered, or 4,096 of the user's, it answers `busy` (`503`,
+  counting `auth_busy`) and the token lives out its lifetime. `/auth` takes only
   `application/json`, which a cross-origin page cannot send without a preflight.
 - **Private windows.** Private or incognito windows keep cookies in memory,
   apart from normal windows: they sign in on their own, and the session ends at
