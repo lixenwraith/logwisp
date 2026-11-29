@@ -221,7 +221,7 @@ func (r *Reporter) Refused(msg string, fields func() []any) {
 // ErrorLog is the listener's http.Server ErrorLog, through lw's log and its
 // escaping. What the server reports a peer causes at will, a failed TLS
 // handshake or an HTTP/2 protocol error a connection, so each is a refusal;
-// only a handler's panic, lw's own fault, is always a WARN.
+// a handler's panic and a failed accept, lw's own faults, are always a WARN.
 func (r *Reporter) ErrorLog() *stdlog.Logger {
 	return stdlog.New(errorLog{r}, "", 0)
 }
@@ -234,7 +234,7 @@ func (w errorLog) Write(p []byte) (int, error) {
 	case handshake:
 		addr, reason, _ := strings.Cut(rest, ": ")
 		w.r.Refused("TLS handshake failed", func() []any { return []any{"remote_addr", addr, "error", reason} })
-	case strings.Contains(msg, "panic serving"):
+	case strings.Contains(msg, "panic serving"), strings.HasPrefix(msg, "http: Accept error"):
 		w.r.Warn(msg)
 	default:
 		w.r.Refused("HTTP connection error", func() []any { return []any{"error", msg} })

@@ -27,8 +27,8 @@ type Runner interface {
 	// Start runs specs in place of what runs, as the daemon's reloads do: an
 	// edit of flows alone swapped in place, sources and sinks running on,
 	// unless whole; anything else rebuilt. It returns the tap of what runs
-	// then, the same after a swap: on an error the earlier run's when the
-	// new pipelines did not build, nil when nothing runs.
+	// then, the same after a swap: on an error the earlier pipelines', run on
+	// or started again, nil when nothing runs.
 	Start(specs []config.Spec, whole bool, ask Ask) (*core.Tap, error)
 	Stop()
 	State() RunState

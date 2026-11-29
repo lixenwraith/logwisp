@@ -192,7 +192,6 @@ _arguments -S \
 	'*--format=:value:_default' \
 	'*--heartbeat=:value:_default' \
 	'(-h --help)'{-h,--help} \
-	'--logging.console.target=:value:_default' \
 	'--logging.file.directory=:directory:_files -/' \
 	'--logging.file.max_size_mb=:value:_default' \
 	'--logging.file.max_total_size_mb=:value:_default' \

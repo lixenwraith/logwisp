@@ -75,10 +75,10 @@ type FileSource struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	// Statistics
-	totalEntries  atomic.Uint64
-	startTime     time.Time
-	lastEntryTime core.AtomicTime
+	totalEntries   atomic.Uint64
+	droppedEntries atomic.Uint64 // read, then cut off by Stop while the pipeline was full
+	startTime      time.Time
+	lastEntryTime  core.AtomicTime
 }
 
 // NewFileSourcePlugin creates a file source through plugin factory
@@ -216,12 +216,13 @@ func (fs *FileSource) GetStats() source.SourceStats {
 	fs.mu.RUnlock()
 
 	return source.SourceStats{
-		ID:            fs.id,
-		Type:          "file",
-		TotalEntries:  fs.totalEntries.Load(),
-		StartTime:     fs.startTime,
-		LastEntryTime: lastEntry,
-		Details:       details,
+		ID:             fs.id,
+		Type:           "file",
+		TotalEntries:   fs.totalEntries.Load(),
+		DroppedEntries: fs.droppedEntries.Load(),
+		StartTime:      fs.startTime,
+		LastEntryTime:  lastEntry,
+		Details:        details,
 	}
 }
 
@@ -438,6 +439,7 @@ func (fs *FileSource) publish(entry core.LogEntry) {
 		select {
 		case ch <- entry:
 		case <-fs.ctx.Done():
+			fs.droppedEntries.Add(1)
 		}
 	}
 }

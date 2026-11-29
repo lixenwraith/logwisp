@@ -72,6 +72,64 @@ func TestRefusingSourceIsRetriedWithBackoff(t *testing.T) {
 	}
 }
 
+// A link its source closes after it outlived backoff_min_ms, as the source's
+// idle timeout does, is dialled again for the next entry: no write fails
+func TestALinkTheSourceClosedIsDialledAgain(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	entries := make(chan string, 4)
+	go func() {
+		for first := true; ; first = false {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn, idle bool) {
+				defer conn.Close()
+				if idle { // the first link is closed as an idle one is
+					time.AfterFunc(200*time.Millisecond, func() { conn.Close() })
+				}
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					if line := scanner.Text(); strings.Contains(line, "entry") {
+						entries <- line
+					}
+				}
+			}(conn, first)
+		}
+	}()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	p, _ := strconv.ParseInt(port, 10, 64)
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	created, err := NewTCPChainSinkPlugin("fwd", map[string]any{
+		"host": "127.0.0.1", "port": p, "backoff_min_ms": int64(50),
+	}, log.NewLogger(), session.NewProxy(manager, "fwd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := created.(*TCPChainSink)
+	if err := sink.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sink.Stop)
+	for i, wait := range []time.Duration{0, 400 * time.Millisecond} {
+		time.Sleep(wait)
+		sink.Input() <- core.TransportEvent{Time: time.Now(), Payload: fmt.Appendf(nil, "entry %d", i)}
+		select {
+		case <-entries:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("entry %d did not arrive", i)
+		}
+	}
+	if n := sink.writeErrors.Load(); n != 0 {
+		t.Fatalf("%d write errors on a link the source closed", n)
+	}
+}
+
 // Stop delivers what is queued, so the end of a finite input reaches the
 // source whole, and returns at the flush bound when the source stops reading.
 func TestStopDeliversTheQueueWithinTheBound(t *testing.T) {

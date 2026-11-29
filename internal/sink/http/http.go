@@ -232,7 +232,9 @@ func (h *HTTPSink) serve(ctx context.Context, ln net.Listener) error {
 	// A GET pattern also serves HEAD, and a HEAD stream is a registered client
 	// whose body writes are discarded: it never reads, so nothing but the peer
 	// closing the connection ends it. The status path answers one either way.
-	mux.HandleFunc(http.MethodHead+" "+exact(h.config.StreamPath), streamHeadNotAllowed)
+	// Every other method's 405 then names GET alone, not the HEAD refused.
+	mux.HandleFunc(http.MethodHead+" "+exact(h.config.StreamPath), streamGETOnly)
+	mux.HandleFunc(exact(h.config.StreamPath), streamGETOnly)
 
 	// One wrapper covers stream and status, and keeps the handlers themselves
 	// unaware of authorization; a nil policy admits every request. Login, the
@@ -699,7 +701,7 @@ func exact(p string) string {
 }
 
 // streamHeadNotAllowed refuses a body-less read of a stream that is only a body
-func streamHeadNotAllowed(w http.ResponseWriter, _ *http.Request) {
+func streamGETOnly(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Allow", http.MethodGet)
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 }

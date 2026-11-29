@@ -300,7 +300,7 @@ How the log's text is cleaned:
 .Cm json
 .Pq the default: control characters escaped ,
 .Cm raw
-.Pq unchanged ,
+.Pq unchanged, where the raw format writes it: txt and json escape what they quote ,
 .Cm txt
 .Pq Ql < No and non-printable characters as hex
 or
@@ -343,15 +343,6 @@ Delete
 files there older than
 .Ar hours
 .Pq default 168, 0 to keep them .
-.It Fl \-logging.console.target= Ns Ar target
-Accepted, as
-.Cm stdout ,
-.Cm stderr
-or
-.Cm split ,
-and ignored:
-.Fl \-logging.output
-chooses the stream.
 .El
 .Ss Pipeline specifications
 Pipelines can be given on the command line or in the environment instead of
@@ -441,6 +432,8 @@ specification, and
 .Fl u
 is
 .Fl \-user .
+A key given no value, as an unset shell variable leaves it, fails rather than
+take its default.
 A
 .Cm path
 is a file, a directory, whose files are followed, or a glob, and this host
@@ -855,8 +848,9 @@ Reread the configuration file, certificates and credentials, and rebuild
 every pipeline, even for an edit of flows alone, which a watched reload swaps
 in place.
 An invalid configuration leaves the running service untouched; one that builds
-but fails to start, as on a port another process holds, leaves nothing running
-until a later reload succeeds.
+but fails to start, as on a port another process holds, starts the previous
+configuration again, rebuilt, and only when that fails too leaves nothing
+running until a later reload succeeds.
 Before the service runs,
 .Dv SIGHUP
 is ignored, as under

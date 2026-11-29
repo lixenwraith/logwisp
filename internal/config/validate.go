@@ -36,9 +36,6 @@ func ValidateConfig(cfg *Config) error {
 	writers := map[string]string{}
 	if l := cfg.Logging; l != nil {
 		errs = append(errs, checkTags(reflect.ValueOf(l).Elem(), "logging."))
-		if l.Console != nil {
-			errs = append(errs, checkTags(reflect.ValueOf(l.Console).Elem(), "logging.console."))
-		}
 		if l.File != nil {
 			errs = append(errs, checkTags(reflect.ValueOf(l.File).Elem(), "logging.file."))
 		}
@@ -674,7 +671,7 @@ func checkFileKeys(path string) error {
 	if err != nil {
 		return err
 	}
-	root, err := fileTable(data)
+	root, err := toml.NewParser(data).Parse()
 	if err != nil {
 		return err
 	}
@@ -685,7 +682,7 @@ func checkFileKeys(path string) error {
 // there, and opens nothing it names; settings are the paths it sets outside
 // the pipelines, sorted
 func ParseFile(data []byte) (cfg *Config, settings []string, err error) {
-	root, err := fileTable(data)
+	root, err := toml.NewParser(data).Parse()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -703,17 +700,4 @@ func ParseFile(data []byte) (cfg *Config, settings []string, err error) {
 	slices.Sort(settings)
 	cfg = &Config{}
 	return cfg, settings, Scan(root, cfg)
-}
-
-// fileTable is a file's root table without the keys lw ignores there
-func fileTable(data []byte) (map[string]any, error) {
-	root, err := toml.NewParser(data).Parse()
-	if err != nil {
-		return nil, err
-	}
-	delete(root, "config_file") // runtime metadata, documented as ignored in the file
-	for _, key := range []string{"version", "check", "dump"} {
-		delete(root, key) // command-line switches, which earlier lw --dump output wrote
-	}
-	return root, nil
 }

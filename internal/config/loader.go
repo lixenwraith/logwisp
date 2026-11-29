@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/lixenwraith/logwisp/internal/core"
@@ -76,6 +77,7 @@ func Load(args Args) (*Manager, error) {
 		WithTypedValidator(func(cfg *Config) error {
 			effective := *cfg // the builder keeps cfg; only the copy is replaced
 			if invalid = m.usePipelines(&effective); invalid == nil {
+				nameParts(&effective)
 				invalid = ValidateConfig(&effective)
 			}
 			return invalid
@@ -92,8 +94,12 @@ func Load(args Args) (*Manager, error) {
 		switch {
 		case invalid != nil:
 			return nil, fmt.Errorf("invalid configuration:\n%w", invalid)
-		case !isExplicit && errors.Is(err, lconfig.ErrFileAccess):
-			return nil, fmt.Errorf("config file %q, found without -c: %w; -c reads a file another user owns", configPath, err)
+		case errors.Is(err, lconfig.ErrFileAccess):
+			// The library's own refusal of a discovered file another user owns
+			if !isExplicit && strings.Contains(fileError{err}.Error(), "not owned by current user") {
+				return nil, fmt.Errorf("config file %q, found without -c: %w; -c reads a file another user owns", configPath, fileError{err})
+			}
+			return nil, fmt.Errorf("config file %q: %w", configPath, fileError{err})
 		case !errors.Is(err, lconfig.ErrConfigNotFound):
 			return nil, fmt.Errorf("failed to load or validate config: %w", err)
 		}
@@ -105,6 +111,28 @@ func Load(args Args) (*Manager, error) {
 	m.read = err == nil
 	m.config = cfg
 	return m, nil
+}
+
+// fileError reads as a file's failure in lixenwraith/config's own words,
+// without the kinds it joins in, which name a parse error "file access denied"
+type fileError struct{ err error }
+
+func (f fileError) Unwrap() error { return f.err }
+
+func (f fileError) Error() string {
+	var words []string
+	var walk func(error)
+	walk = func(e error) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, each := range joined.Unwrap() {
+				walk(each)
+			}
+		} else if e != lconfig.ErrFileAccess && e != lconfig.ErrDecode {
+			words = append(words, e.Error())
+		}
+	}
+	walk(f.err)
+	return strings.Join(words, "; ")
 }
 
 // BuiltIn reports whether the pipelines are lw's built-in pipe: no file, flag
@@ -126,6 +154,7 @@ func (m *Manager) Snapshot() (*Config, error) {
 	if err := m.usePipelines(cfg); err != nil {
 		return nil, err
 	}
+	nameParts(cfg)
 	// The top-level color is each console sink's default; the maps are fresh
 	for _, p := range cfg.Pipelines {
 		for i, s := range p.PluginSinks {
@@ -159,6 +188,17 @@ func Uninherit(pipelines []PipelineConfig, color string) {
 }
 
 // usePipelines replaces the file's or default pipelines with the spec ones.
+// nameParts names cfg's unnamed sources and sinks in copies of its lists, so
+// the loader's own value keeps what the file said
+func nameParts(cfg *Config) {
+	cfg.Pipelines = slices.Clone(cfg.Pipelines)
+	for i := range cfg.Pipelines {
+		p := &cfg.Pipelines[i]
+		p.PluginSources, p.PluginSinks = slices.Clone(p.PluginSources), slices.Clone(p.PluginSinks)
+		NameParts(p)
+	}
+}
+
 func (m *Manager) usePipelines(cfg *Config) error {
 	if len(m.specs) == 0 {
 		return nil
@@ -176,7 +216,7 @@ func (m *Manager) Reload() (*Config, error) {
 	// its removal is one: the loader would keep the removed file's values.
 	err := m.config.LoadFile(m.path)
 	if err != nil && (m.explicit || m.read || !errors.Is(err, ErrConfigNotFound)) {
-		return nil, fmt.Errorf("reload %q: %w", m.path, err)
+		return nil, fmt.Errorf("reload %q: %w", m.path, fileError{err})
 	}
 	m.read = m.read || err == nil
 	return m.Snapshot()
@@ -210,9 +250,6 @@ func defaults() *Config {
 				MaxSizeMB:      100,
 				MaxTotalSizeMB: 1000,
 				RetentionHours: 168, // 7 days
-			},
-			Console: &LogConsoleConfig{
-				Target: "stderr",
 			},
 		},
 		Pipelines: []PipelineConfig{pipeDefault("pipe")},

@@ -62,8 +62,9 @@ key alone means true:
       --logging.format=FORMAT   txt|json|raw (default: txt)
       --logging.sanitization=POLICY
                                 json (default: escapes control characters),
-                                raw (unchanged), txt (hex for '<' and
-                                non-printables) or shell (strips; lossy)
+                                raw (unchanged in the raw format), txt (hex
+                                for '<' and non-printables) or shell
+                                (strips; lossy)
       --logging.file.directory=DIR
                                 Where file and all write (default: ./log);
                                 the limits below delete only lw's files in
@@ -77,9 +78,6 @@ key alone means true:
       --logging.file.retention_hours=H
                                 Delete lw's files there older than H hours
                                 (default: 168; 0 keeps them)
-      --logging.console.target=TARGET
-                                Accepted without effect: --logging.output
-                                chooses the console
 
 Pipelines (they replace the configuration file's pipelines):
   -p, --preset NAME[:KEY=VALUE,...]

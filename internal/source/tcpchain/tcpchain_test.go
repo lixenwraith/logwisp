@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -62,6 +63,49 @@ func TestBurstIsAdmittedUpToMaxConnections(t *testing.T) {
 	}
 	if admitted != limit {
 		t.Fatalf("admitted %d of a burst of %d, max_connections %d", admitted, burst, limit)
+	}
+}
+
+// A full pipeline stalls the link instead of dropping its entries: TCP
+// carries the wait back to the sink, and each arrives once there is room
+func TestAFullPipelineStallsTheLink(t *testing.T) {
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().String()
+	probe.Close()
+	_, port, _ := net.SplitHostPort(addr)
+	p, _ := strconv.ParseInt(port, 10, 64)
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	created, err := NewTCPChainSourcePlugin("in", map[string]any{"host": "127.0.0.1", "port": p, "buffer_size": int64(1)},
+		log.NewLogger(), session.NewProxy(manager, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := created.(*TCPChainSource)
+	entries := src.Subscribe()
+	if err := src.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(src.Stop)
+	conn, err := net.Dial("tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte(`{"logwisp":1,"node":"edge"}` + "\n" + strings.Repeat(`{"msg":"m"}`+"\n", 3)))
+	time.Sleep(200 * time.Millisecond)
+	if n := src.droppedEntries.Load(); n != 0 || len(entries) != 1 {
+		t.Fatalf("a full queue: %d dropped, %d queued", n, len(entries))
+	}
+	for i := range 3 {
+		select {
+		case <-entries:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("entry %d did not arrive once there was room", i)
+		}
 	}
 }
 

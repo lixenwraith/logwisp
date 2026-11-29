@@ -40,9 +40,9 @@ func LogDir(dir, file string) error {
 
 // CheckLogDir refuses, of what exists, a directory every user can write, where
 // another could plant file as a link to what lw may write, and a file that is
-// not a regular one: the writer's first open follows a link and waits on a
-// FIFO. It makes nothing, so a plugin's constructor runs it: lw --check and a
-// reload then refuse before the running service stops.
+// not a regular one, which the writer refuses only at its open. It makes
+// nothing, so a plugin's constructor runs it: lw --check and a reload then
+// refuse before the running service stops.
 func CheckLogDir(dir, file string) error {
 	info, err := os.Stat(dir)
 	if errors.Is(err, fs.ErrNotExist) {

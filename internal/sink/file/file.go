@@ -72,6 +72,9 @@ func NewFileSinkPlugin(
 	writerConfig.MinDiskFreeKB = opts.MinDiskFreeMB * 1000
 	writerConfig.RetentionPeriodHrs = opts.RetentionHours
 	writerConfig.CleanupOwnFiles = true // the limits delete this sink's files alone
+	// Its group may read the files, as under the services' umask; a link at
+	// the path is refused at the open too, not only by CheckLogDir before it
+	writerConfig.FileMode, writerConfig.FollowSymlinks = 0o640, false
 	writerConfig.BufferSize = opts.BufferSize
 	writerConfig.FlushIntervalMs = opts.FlushIntervalMs
 	// The payload is already formatted: the writer adds nothing and writes the file only

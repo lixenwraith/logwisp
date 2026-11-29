@@ -123,7 +123,8 @@ Options, each as type and default:
   `NAME.log` and rotates it to `NAME_YYMMDD_HHMMSS.log`, adding
   `_1`, `_2`, ... when that name is taken. The limits below count and delete
   only these files, so file sinks, lw's own log and other programs can share
-  the directory. What it creates of the path is `0750`. It refuses to start
+  the directory. What it creates of the path is `0750`, its files `0640`, the
+  umask aside. It refuses to start
   in a directory every user can write, where another could plant `NAME.log`
   as a link, and when `NAME.log` is a link, a FIFO or anything but a regular
   file.
@@ -476,9 +477,9 @@ Options, each as type and default:
   closes and what is left is lost.
 - A source never writes once a link is up, so the sink watches each link: a
   line from the source is a refusal (a sink without `scram` facing a `scram`
-  source), logged at WARN as `Chain link refused`; EOF closes the link at
-  once, so no entry is written into it and lost: the next write fails and
-  goes on a new link.
+  source), logged at WARN as `Chain link refused`; EOF ends the link at once,
+  and the next entry goes on a new one, dialled without a wait when the link
+  outlived `backoff_min_ms`, as one a source's idle timeout closes did.
 - Because delivery blocks the sink's run loop during an outage, back-pressure
   surfaces as a full input queue and is counted by the pipeline as
   `total_dropped_by_sink`.

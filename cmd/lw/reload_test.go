@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lixenwraith/logwisp/internal/authz"
+	"github.com/lixenwraith/logwisp/internal/core"
 	"github.com/lixenwraith/logwisp/internal/plugin"
 	"github.com/lixenwraith/logwisp/internal/session"
 	"github.com/lixenwraith/logwisp/internal/testutil"
@@ -69,6 +70,43 @@ func TestStartupEndsWithTheFirstService(t *testing.T) {
 	}
 }
 
+// A reload whose new service fails to start, on a port another process
+// holds, starts the previous configuration again on the sockets lw kept
+func TestAReloadThatFailsToStartRestoresThePrevious(t *testing.T) {
+	testLogger(t)
+	path := filepath.Join(t.TempDir(), "empty.toml")
+	testutil.WriteFile(t, path, "")
+	held, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	free, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	free.Close()
+	sink := func(addr string) string { _, port, _ := net.SplitHostPort(addr); return "tcp:port=" + port }
+	old := loadTestConfig(t, path, "--source", "null", "--sink", sink(addr))
+	svc, cancel, err := bootstrapInitial(context.Background(), old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := loadTestConfig(t, path, "--source", "null", "--sink", sink(held.Addr().String()))
+	back, cfg, _, err := handleReload(context.Background(), next, old, svc, cancel, nil)
+	if !errors.Is(err, errRestored) || back == nil || cfg != old {
+		t.Fatalf("restored %v, config %v: %v", back != nil, cfg == old, err)
+	}
+	defer core.ReleaseIdle()
+	defer back.Shutdown()
+	conn, err := net.Dial("tcp4", addr)
+	if err != nil {
+		t.Fatalf("the previous listener: %v", err)
+	}
+	conn.Close()
+}
+
 func TestInvalidReloadLeavesStatusReporterRunning(t *testing.T) {
 	testLogger(t)
 	path := filepath.Join(t.TempDir(), "config.toml")
@@ -87,7 +125,7 @@ func TestInvalidReloadLeavesStatusReporterRunning(t *testing.T) {
 				cfg.Pipelines[0].PluginSinks[0].Config["buffer_size"] = ^uint64(0)
 			}
 			cancelled := false
-			svc, next, _, err := handleReload(context.Background(), cfg, nil, func() { cancelled = true }, nil)
+			svc, next, _, err := handleReload(context.Background(), cfg, nil, nil, func() { cancelled = true }, nil)
 			if err == nil || svc != nil || next != nil || cancelled {
 				t.Fatalf("invalid reload affected running state: svc=%v cfg=%v cancelled=%v error=%v", svc, next, cancelled, err)
 			}

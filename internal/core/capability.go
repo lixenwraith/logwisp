@@ -1,6 +1,5 @@
 package core
 
-// Capability represents a plugin feature
 type Capability string
 
 const (
@@ -11,14 +10,9 @@ const (
 	CapAuth     Capability = "auth"
 
 	// Session capabilities
-	CapSessionAware   Capability = "session_aware"
-	CapMultiSession   Capability = "multi_session"
-	CapSingleInstance Capability = "single_instance"
+	CapSessionAware Capability = "session_aware"
+	CapMultiSession Capability = "multi_session"
 
 	// Flow capabilities
 	CapBackpressure Capability = "backpressure" // a full input stalls the pipeline instead of dropping
-
-	// Stream capabilities
-	CapBidirectional Capability = "bidirectional"
-	CapCompression   Capability = "compression"
 )

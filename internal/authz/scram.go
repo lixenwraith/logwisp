@@ -881,6 +881,7 @@ func (p *Policy) Token(ctx context.Context, client *http.Client, baseURL string)
 	}
 	d := p.dialer
 	defer func() { d.record(err) }()
+	prev := d.pin.Load()
 	d.dropToken() // a rotated server certificate must be able to bind anew
 	ctx, cancel := context.WithTimeout(ctx, ExchangeTimeout)
 	defer cancel()
@@ -907,6 +908,11 @@ func (p *Policy) Token(ctx context.Context, client *http.Client, baseURL string)
 		return "", errors.New("auth: no challenge over TLS")
 	}
 	cb := certHash(*resp.TLS)
+	// The pool's connections were verified under the previous pin: a challenge
+	// from another certificate leaves none of them for the proof and batches
+	if prev != nil && !bytes.Equal(*prev, cb) {
+		client.CloseIdleConnections()
+	}
 	d.pin.Store(&cb) // unbound too: both requests must reach the same server
 	var bind auth.ExchangeOption
 	var binding string

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -214,7 +215,7 @@ func TestTheStateCountsInFilteredAndSinkDrops(t *testing.T) {
 
 // A run's entries reach its tap. A rerun replaces what runs as a reload does:
 // pipelines that do not build leave the earlier ones running, with their tap;
-// a start that fails once those stopped leaves nothing.
+// a start that fails once those stopped starts them again, on a new tap.
 func TestARerunKeepsWhatRunsUntilTheNewPipelinesBuild(t *testing.T) {
 	testLogger(t)
 	r, specs := screenRunnerFor(t, "--quiet")
@@ -241,7 +242,7 @@ func TestARerunKeepsWhatRunsUntilTheNewPipelinesBuild(t *testing.T) {
 	}
 	defer held.Close()
 	taken := fmt.Sprintf("tcp:host=127.0.0.1,port=%d", held.Addr().(*net.TCPAddr).Port)
-	if kept, err := r.Start(specs("--source", "null", "--sink", taken), false, nil); kept != nil || err == nil || len(r.State().Counts) != 0 {
+	if again, err := r.Start(specs("--source", "null", "--sink", taken), false, nil); again == nil || again == tap || !errors.Is(err, errRestored) || len(r.State().Counts) != 1 {
 		t.Fatalf("a rerun that does not start: %v, %v", err, r.State())
 	}
 }

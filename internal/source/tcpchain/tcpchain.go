@@ -417,18 +417,27 @@ type readFunc func([]byte) (int, error)
 
 func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 
-// publish sends a log entry to all subscribers
+// publish waits for every subscriber until Stop: a full pipeline stalls the
+// link, TCP carries the wait back to the sink, which holds its line, and the
+// edge counts what it cannot hold. Stop waits for the links before it closes
+// the subscriptions, so no send outlives them.
 func (s *TCPChainSource) publish(entry core.LogEntry) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	subscribers := s.subscribers
+	s.mu.RUnlock()
 
 	s.totalEntries.Add(1)
 	s.lastEntryTime.Store(entry.Time)
 
-	for _, ch := range s.subscribers {
+	for _, ch := range subscribers {
+		select {
+		case ch <- entry: // first: a select with both ready picks at random
+			continue
+		default:
+		}
 		select {
 		case ch <- entry:
-		default:
+		case <-s.ctx.Done():
 			s.droppedEntries.Add(1)
 		}
 	}

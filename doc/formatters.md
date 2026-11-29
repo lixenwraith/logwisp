@@ -28,7 +28,8 @@ Each as type and default:
 - `type` (string, `raw`): `raw`, `txt`, or `json`.
 - `sanitizer_policy` (string, derived from `type`): `raw`, `txt`, `json`, or
   `shell`.
-- `flags` (int64, `0`): bitmask override; `0` selects a per-type default.
+- `flags` (int64, `0`): bitmask override, 0 to 63; `0` selects a per-type
+  default.
 - `timestamp_format` (string, `time.RFC3339Nano`): Go reference layout, e.g.
   `"2006-01-02T15:04:05Z07:00"`.
 
@@ -64,8 +65,9 @@ and fields, so `raw` writes `<msg> <fields>` rather than the original object.
 Human-readable lines, `<time> <level> <source> <message>`, any fields after
 the message. The message and the fields are each double-quoted when empty or
 holding whitespace, a non-printable character, a quote, or a shell or `=`
-character (`$`, `;`, `<`, `*`, ...), with `"` and `\` backslash-escaped
-inside; the time and source never are:
+character (`$`, `;`, `<`, `*`, ...), and escaped inside as a JSON string is
+(`\"`, `\\`, `\t`, `\u001b`); the time and source are escaped alike, never
+quoted. Under any policy a txt line holds no control character:
 
 ```
 2026-01-02T15:04:05.123Z ERROR edge-01/app.log "connection refused"
@@ -106,8 +108,9 @@ from LogWisp's configuration.
 
 ## Flags
 
-`flags` is a bitmask passed to the underlying formatter. Leave it at `0` unless
-you need to override the defaults.
+`flags` is a bitmask of the bits below, passed to the underlying formatter;
+any other bit is refused. Leave it at `0` unless you need to override the
+defaults.
 
 - `1` Raw: bypass formatting and sanitization entirely.
 - `2` ShowTimestamp: emit the timestamp.
@@ -140,7 +143,7 @@ Each policy, then what to use it with:
   (`<b>` becomes `<3c>b>`).
   - File and console sinks.
 - `json`: writes control characters as JSON escapes (`\t`, `\u001b`) into
-  the text, which `type = "json"` quotes again: a reader that decodes the
+  the text, which `txt` and `json` quote again: a reader that decodes the
   record gets the escape, never the character.
   - `type = "json"`.
 - `shell`: strips shell metacharacters, whitespace, and control characters.
@@ -148,8 +151,8 @@ Each policy, then what to use it with:
 
 Every policy but `raw` replaces invalid UTF-8 with U+FFFD. `type = "json"` is
 valid JSON under any policy, since its own quoting escapes control characters
-and replaces invalid UTF-8; with policy `raw` the decoded message keeps its
-control characters. With `type = "raw"` and `flags = 0` no policy applies (`1`
+and replaces invalid UTF-8, as `txt`'s does; with policy `raw` the decoded
+message keeps its control characters. With `type = "raw"` and `flags = 0` no policy applies (`1`
 bypasses it). When `sanitizer_policy` is omitted, it is the policy of the same
 name as `type`, so the safe pairing is the default.
 

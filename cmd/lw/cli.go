@@ -295,15 +295,18 @@ func presetCommands() []subcommand {
 		}
 		s.synopsis = strings.Join(append(synopsis, "[--KEY VALUE...]"), " ")
 		s.define = func(fs *flag.FlagSet) func(stdout, stderr io.Writer) error {
-			values := map[string]*string{}
 			for _, k := range p.Params {
-				values[k.Name] = fs.String(k.Name, k.Default, k.Usage())
+				fs.String(k.Name, k.Default, k.Usage())
 			}
 			return func(stdout, _ io.Writer) error {
-				set := map[string]string{}
-				for name, v := range values {
-					set[name] = *v
-				}
+				set := map[string]string{} // the flags given, a short as its long; the rest take their defaults
+				fs.Visit(func(f *flag.Flag) {
+					name := f.Name
+					if s, ok := shorts[name]; ok {
+						name = s.long
+					}
+					set[name] = f.Value.String()
+				})
 				pipeline, err := config.ExpandPreset(p.Name, set, config.HostIsDir)
 				if err != nil {
 					return usageError(err.Error())

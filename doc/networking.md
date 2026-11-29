@@ -355,7 +355,8 @@ preamble, headers, and entry encoding.
   `last_auth_error`.
 - A version skew: `tcp_chain` logs WARN `Rejected chain connection`
   (unsupported protocol version), counted only under `scram`, in
-  `auth_rejected`; `http_chain` answers `400` and counts `rejected_requests`.
+  `auth_rejected`; `http_chain` answers `400`, logs WARN `Rejected chain
+  request` and counts `rejected_requests`.
 - On `http_chain`, remember entries wait up to `flush_interval_ms` before a
   batch is sent.
 

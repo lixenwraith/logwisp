@@ -5,7 +5,7 @@
 
 PORTNAME=	logwisp
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.40.0
+DISTVERSION=	0.44.0
 CATEGORIES=	sysutils
 
 MAINTAINER=	maintainer@example.org
@@ -49,6 +49,7 @@ post-install-DOCS-on:
 	${MKDIR} ${STAGEDIR}${DOCSDIR}/doc ${STAGEDIR}${DOCSDIR}/config
 	${INSTALL_DATA} ${WRKSRC}/README.md ${WRKSRC}/logwisp-logo.svg ${STAGEDIR}${DOCSDIR}
 	${INSTALL_DATA} ${WRKSRC}/doc/*.md ${WRKSRC}/doc/lw.1 ${STAGEDIR}${DOCSDIR}/doc
+	${RM} ${STAGEDIR}${DOCSDIR}/doc/agent-notes.md
 	${INSTALL_DATA} ${WRKSRC}/config/logwisp.toml ${STAGEDIR}${DOCSDIR}/config
 
 .include <bsd.port.mk>

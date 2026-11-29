@@ -136,15 +136,14 @@ the preamble expressed as headers.
   - `Content-Type`: `application/x-ndjson`.
   - `Authorization`: `Bearer <token>`, under `scram`.
 - Response header
-  - `X-Logwisp-Accepted`: the number of entries decoded, those a full
-    pipeline then drops included.
+  - `X-Logwisp-Accepted`: the number of entries decoded.
 
 Responses: `204` on success; `400` for a bad protocol version, a malformed
 node label or a transfer error, a line over 1 MiB included; `413` past
 `max_body_bytes`; `404` for another path; `405` for a non-`POST` method;
 `429` (with `Retry-After`) past `acl.requests_per_second_per_client`; `503`
-when the bodies being read pass 64 times `max_body_bytes` or the source is
-stopping, which the sink retries; `401` for a missing, invalid or expired
+when the bodies being read pass 64 times `max_body_bytes`, the pipeline cannot
+take the batch whole or the source is stopping, which the sink retries; `401` for a missing, invalid or expired
 token; `403` for a refused certificate or node label.
 
 Under `scram` the sink first logs in with two `POST /auth` requests, each
@@ -185,7 +184,9 @@ in at ingest. A line that does not decode is skipped and counted in
   when a successful request's response is lost; there is no de-duplication
   downstream.
 - Both: while a link is down or a batch retries, the sink's input queue fills
-  and the pipeline counts drops in `total_dropped_by_sink`. An entry whose
+  and the pipeline counts drops in `total_dropped_by_sink`. A source whose
+  pipeline is full holds back the same way: `tcp_chain` stops reading the
+  link, `http_chain` answers `503`, so the drops are counted at the edge. An entry whose
   line would pass the sources' 1 MiB cap is dropped at the sink, counted in
   `oversized`.
 

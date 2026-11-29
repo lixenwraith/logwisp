@@ -341,6 +341,10 @@ func applyPreset(p *PipelineConfig, name string, values map[string][]string, isD
 			return fmt.Errorf("preset %s has no key %q (valid: %s)", name, k, strings.Join(keys, ", "))
 		case len(each) > 1 && !r.Params[j].List:
 			return &KeyError{k, errors.New("takes one value")}
+		case slices.Contains(each, ""):
+			// A key given no value, as an unset variable leaves it, is not a
+			// key left out: users= or allow= would open what the line closes
+			return &KeyError{k, errors.New("is empty; leave the key out for its default")}
 		}
 		v[k] = cmp.Or(strings.Join(each, ","), v[k])
 	}

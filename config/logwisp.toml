@@ -19,8 +19,7 @@
 ### [...auth] authenticates peers by certificate (mtls) or password (scram;
 ### credentials via `lw auth`), and the listeners' [...acl] admits peers by
 ### address, or by the client an L4 proxy's PROXY header names, and limits
-### each client. Unknown keys are refused, except a top-level config_file,
-### version, check or dump, which is ignored.
+### each client. Unknown keys are refused.
 ###############################################################################
 
 ###############################################################################
@@ -48,10 +47,6 @@
 # max_size_mb = 100
 # max_total_size_mb = 1000              # past it lw's oldest files there are deleted
 # retention_hours = 168.0               # lw's files there older than this are deleted; 0 keeps them
-
-## Validated but NOT applied: the console destination comes from `output` above.
-# [logging.console]
-# target = "stderr"                     # stdout|stderr|split
 
 ###############################################################################
 ### Pipelines: plugin_sources -> flow -> plugin_sinks
@@ -92,8 +87,7 @@
 # enabled = false
 # interval_ms = 1000                    # At least 100
 # include_timestamp = false             # false: level only; the raw format shows neither
-# include_stats = false                 # Adds type, beat_count and, from the second beat, interval_ms
-# format = "txt"                        # txt|json|raw; kept for older files: heartbeats use the flow's format
+# include_stats = false                 # Adds type, beat_count and, from the second beat, interval_ms; written in the flow's format
 
 ###============================================================================
 ### TLS (a [...tls] table on every network source and sink)

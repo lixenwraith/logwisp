@@ -76,6 +76,9 @@ type HTTPChainSource struct {
 
 	mu      sync.RWMutex
 	stopped bool // under mu: set before the subscriber channels close
+	// publishing makes a batch's check for room and its publishing one step,
+	// so batches checked at once cannot each take the room the other counted
+	publishing sync.Mutex
 
 	inFlight atomic.Int64 // bytes of the bodies being read and published
 	budget   int64        // what inFlight may reach
@@ -301,6 +304,9 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	if r.Header.Get(chain.HeaderProtocol) != strconv.Itoa(chain.ProtocolVersion) {
 		s.rejectedRequests.Add(1)
+		s.refusals.Refused("Rejected chain request", func() []any {
+			return []any{"remote_addr", r.RemoteAddr, "error", "unsupported protocol version"}
+		})
 		http.Error(w, "unsupported protocol version", http.StatusBadRequest)
 		return
 	}
@@ -312,6 +318,7 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 	declaredNode := r.Header.Get(chain.HeaderNode)
 	if err := chain.CheckNode(declaredNode); err != nil {
 		s.rejectedRequests.Add(1)
+		s.refusals.Refused("Rejected chain request", func() []any { return []any{"remote_addr", r.RemoteAddr, "error", err} })
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -376,6 +383,23 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "source stopping", http.StatusServiceUnavailable)
 		return
 	}
+	// A batch the pipeline cannot take whole gets a 503 the sink retries, so
+	// the edge holds it; one larger than the queue is taken as it fits
+	lines := bytes.Count(body, []byte{'\n'})
+	if len(body) > 0 && body[len(body)-1] != '\n' {
+		lines++
+	}
+	s.publishing.Lock()
+	if !s.room(lines) {
+		s.publishing.Unlock()
+		s.mu.RUnlock()
+		s.rejectedRequests.Add(1)
+		s.refusals.Refused("Batch refused: the pipeline is full", func() []any {
+			return []any{"remote_addr", r.RemoteAddr}
+		})
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
 	accepted := 0
 	var entry core.LogEntry
 	for line := range bytes.Lines(body) {
@@ -391,6 +415,7 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 		s.publish(entry)
 		accepted++
 	}
+	s.publishing.Unlock()
 	s.mu.RUnlock()
 	s.proxy.UpdateActivity(s.sessionFor(remoteHost, connNode, netacl.ContextPeerAddr(r.Context()), r.TLS, ident))
 
@@ -479,6 +504,17 @@ func (s *HTTPChainSource) sessionFor(remoteHost, node, peer string, cs *tls.Conn
 	sess := s.proxy.CreateSession(remoteHost, meta)
 	s.sessions[key] = sess.ID
 	return sess.ID
+}
+
+// room reports whether every subscriber's queue takes n entries more, or
+// could never hold them; s.mu is held for reading, s.publishing locked
+func (s *HTTPChainSource) room(n int) bool {
+	for _, ch := range s.subscribers {
+		if free := cap(ch) - len(ch); free < n && n <= cap(ch) {
+			return false
+		}
+	}
+	return true
 }
 
 // publish sends a log entry to all subscribers; s.mu is held for reading

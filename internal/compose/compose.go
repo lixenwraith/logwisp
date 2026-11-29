@@ -127,10 +127,7 @@ func (c *Composition) settle() error {
 		if p.Flow == nil {
 			p.Flow = &config.FlowConfig{}
 		}
-		name(len(p.PluginSources), func(j int) *string { return &p.PluginSources[j].ID },
-			func(j int) string { return p.PluginSources[j].Type })
-		name(len(p.PluginSinks), func(j int) *string { return &p.PluginSinks[j].ID },
-			func(j int) string { return p.PluginSinks[j].Type })
+		config.NameParts(p)
 		for key, stage := range stages(p.Flow) {
 			if !stage.IsNil() {
 				config.FillOn(key, stage.Interface())
@@ -174,23 +171,6 @@ func unsetDefaults(keys []config.Key, m map[string]any) {
 			if sub, ok := v.(map[string]any); ok {
 				unsetDefaults(k.Keys, sub)
 			}
-		}
-	}
-}
-
-// name gives the parts a file left unnamed the ids their specs would get: the
-// shell forms write no empty id
-func name(n int, id func(int) *string, typ func(int) string) {
-	var taken []string
-	for j := range n {
-		if *id(j) != "" {
-			taken = append(taken, *id(j))
-		}
-	}
-	for j := range n {
-		if *id(j) == "" {
-			*id(j) = config.FreeID(typ(j), taken)
-			taken = append(taken, *id(j))
 		}
 	}
 }
