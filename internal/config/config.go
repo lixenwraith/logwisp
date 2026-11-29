@@ -75,7 +75,6 @@ type HeartbeatConfig struct {
 	IntervalMS       int64  `toml:"interval_ms,omitempty" default:"1000" lw:"min=100" help:"milliseconds between heartbeats"`
 	IncludeTimestamp bool   `toml:"include_timestamp,omitempty" help:"stamp each heartbeat with its time"`
 	IncludeStats     bool   `toml:"include_stats,omitempty" help:"add type, beat_count and, from the second beat, the measured interval_ms"`
-	Format           string `toml:"format,omitempty" default:"txt" lw:"enum=txt|json|raw" help:"kept for older files; heartbeats are written in the flow's format"`
 }
 
 // FormatConfig is how a pipeline writes its entries
@@ -132,10 +131,9 @@ type FilterConfig struct {
 // --- Sources ---
 
 type PluginSourceConfig struct {
-	ID         string         `toml:"id"`
-	Type       string         `toml:"type"`
-	Config     map[string]any `toml:"config"`
-	ConfigFile string         `toml:"config_file,omitempty"` // accepted, never read
+	ID     string         `toml:"id"`
+	Type   string         `toml:"type"`
+	Config map[string]any `toml:"config"`
 }
 
 type NullSourceOptions struct{}
@@ -189,10 +187,9 @@ type HTTPChainSourceOptions struct {
 // --- Sinks ---
 
 type PluginSinkConfig struct {
-	ID         string         `toml:"id"`
-	Type       string         `toml:"type"`
-	Config     map[string]any `toml:"config"`
-	ConfigFile string         `toml:"config_file,omitempty"` // accepted, never read
+	ID     string         `toml:"id"`
+	Type   string         `toml:"type"`
+	Config map[string]any `toml:"config"`
 }
 
 type NullSinkOptions struct{}

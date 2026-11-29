@@ -53,7 +53,7 @@ func TestFoundFileOfAnotherUserIsRefused(t *testing.T) {
 
 func TestLoadPrecedenceAndDetachedSnapshots(t *testing.T) {
 	isolateConfig(t)
-	testutil.WriteFile(t, "selected.toml", "config_file = \"ignored.toml\"\n[logging]\nlevel = \"error\"\n")
+	testutil.WriteFile(t, "selected.toml", "[logging]\nlevel = \"error\"\n")
 	t.Setenv("LOGGING_LEVEL", "invalid-bare-variable")
 	t.Setenv("LOGWISP_LOGGING_LEVEL", "debug")
 	m, err := Load(Args{File: "selected.toml", Overrides: []string{"--logging.level=warn", "--quiet"}})
@@ -244,19 +244,14 @@ port = 9000
 }
 
 // A misspelled table path above a plugin's config drops that whole table, so
-// the file itself is checked too; only config_file, as documented, and the
-// switches earlier lw --dump output wrote are tolerated.
+// the file itself is checked too.
 func TestConfigFileRejectsUnknownKeys(t *testing.T) {
 	isolateConfig(t)
 	for key, body := range map[string]string{
 		"pipelines[0].plugin_sinks[0].confg": "[pipelines.plugin_sinks.confg.tls]\nenabled = true",
 		"logging.levle":                      "[logging]\nlevle = \"debug\"",
 	} {
-		testutil.WriteFile(t, "typo.toml", `config_file = "ignored.toml"
-check = false
-dump = false
-version = false
-[[pipelines]]
+		testutil.WriteFile(t, "typo.toml", `[[pipelines]]
 name = "typo"
 [[pipelines.plugin_sources]]
 id = "in"

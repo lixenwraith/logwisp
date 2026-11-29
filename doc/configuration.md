@@ -55,8 +55,8 @@ Top-level keys, each as type and default:
   [console sink](sinks.md#console).
 
 `--version`, `--check`, `--dump`, `--schema` and `--tui` are switches, not
-settings: a file's `version`, `check` or `dump` is ignored, and
-`LOGWISP_CHECK` and its like are refused as unknown variables.
+settings: a file key or `LOGWISP_` variable of their name (`check`,
+`LOGWISP_CHECK`) is refused as unknown.
 
 ## Application Logging
 
@@ -158,8 +158,6 @@ Every source and sink is a plugin instance with three keys:
 - `config`: plugin-specific table; see [Sources](sources.md) and
   [Sinks](sinks.md).
 
-`config_file` on a source or sink is accepted and ignored.
-
 ### Flow stages
 
 Every stage is optional:
@@ -194,9 +192,8 @@ Options, each as type and default:
 - `include_timestamp` (bool, `false`): `false` writes the level only, no
   timestamp; the `raw` format shows neither.
 - `include_stats` (bool, `false`): add `type = "heartbeat"`, `beat_count` and,
-  from the second beat, the measured `interval_ms` as fields.
-- `format` (string, `txt`): `txt`, `json` or `raw`, kept for older files:
-  heartbeats go through the flow's `format`.
+  from the second beat, the measured `interval_ms` as fields. Heartbeats go
+  through the flow's `format`.
 
 Heartbeats are ordinary entries with source `heartbeat` and level `INFO`. They
 are generated after the flow's filter and rate-limit stages, so filters do not
@@ -252,8 +249,7 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
   at a reload: every key the schema does not declare outside a plugin's
   `config` is refused, a line each (`config file "…": unknown key
   "pipelines[0].plugin_sinks[0].confg"`), since a misspelled table path would
-  drop the whole table it heads. A top-level `config_file`, `version`, `check`
-  or `dump` is ignored.
+  drop the whole table it heads.
 - Files a plugin names (certificates, keys, CA files, credentials, password
   files) are read when it is built: at start, at reload and by `lw --check`.
   Those failures name the pipeline and plugin.
