@@ -275,7 +275,7 @@
 # [pipelines.plugin_sources.config]
 # host = "127.0.0.1"                    # This machine only; "0.0.0.0" every IPv4 interface, "::" every IPv6 one
 # port = 9441                           # Required (example)
-# ingest_path = "/ingest"               # Must start with "/"; not "/auth"
+# ingest_path = "/ingest"               # Starts with "/", clean (one trailing "/" allowed), none of { } % ? #; not "/auth"
 # buffer_size = 1000
 # max_body_bytes = 8388608              # Per-request cap (8 MiB)
 # read_timeout_ms = 30000
@@ -472,7 +472,7 @@
 # [pipelines.plugin_sinks.config]
 # host = "aggregator.example.org"       # Required (example); an IPv6 literal bare, e.g. "2001:db8::1"
 # port = 9441                           # Required (example)
-# ingest_path = "/ingest"               # Must start with "/"; not "/auth"
+# ingest_path = "/ingest"               # Starts with "/", clean (one trailing "/" allowed), none of { } % ? #; not "/auth"
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
 # max_batch_count = 100
