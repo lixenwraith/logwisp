@@ -476,8 +476,9 @@ Options, each as type and default:
   closes and what is left is lost.
 - A source never writes once a link is up, so the sink watches each link: a
   line from the source is a refusal (a sink without `scram` facing a `scram`
-  source), logged at WARN as `Chain link refused`; EOF ends the link at once
-  instead of at the next failed write.
+  source), logged at WARN as `Chain link refused`; EOF closes the link at
+  once, so no entry is written into it and lost: the next write fails and
+  goes on a new link.
 - Because delivery blocks the sink's run loop during an outage, back-pressure
   surfaces as a full input queue and is counted by the pipeline as
   `total_dropped_by_sink`.
@@ -567,7 +568,8 @@ Options, each as type and default:
 
 ## Sink Statistics
 
-Every sink reports: `id`, `type`, `total_processed`, `active_connections`,
-`start_time`, `last_processed`, and a type-specific `details` map. The DEBUG
+Every sink reports: `id`, `type`, `total_processed`, `dropped_entries` (what
+dispatch dropped for it, its input full), `active_connections`, `start_time`,
+`last_processed`, and a type-specific `details` map. The DEBUG
 status report spreads `details` into each plugin's line, network sinks' with
 the [auth and acl keys](sources.md#source-statistics).

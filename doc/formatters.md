@@ -55,8 +55,8 @@ The closest to verbatim transport is the `console` source, or the `file`
 source with `raw = true`. The whole line, terminator removed, becomes the
 message and `fields` stays empty; `raw` writes it back with one `\n`. It is not
 byte-exact: empty lines are skipped, CRLF becomes LF, and a line over 1 MiB,
-or one the `file` source reads while it is still being written, continues in
-the next entry. The `file` source's JSON branch splits a line into message
+or one the `file` source finds unterminated for 2 s, continues in the next
+entry. The `file` source's JSON branch splits a line into message
 and fields, so `raw` writes `<msg> <fields>` rather than the original object.
 
 ### txt
@@ -94,10 +94,12 @@ Output has the shape:
 {"time":"2026-01-02T15:04:05.123Z","level":"ERROR","trace":"edge-01/app.log","fields":["connection refused"]}
 ```
 
-`level` is DEBUG, INFO, WARN or ERROR, here and in `txt`. Only `DEBUG`,
-`INFO`, `WARN`, `WARNING` and `ERROR`, all upper or all lower case, are read as
-such; any other level, `TRACE` included, and an entry without one print as
-INFO. Filters see the level as the source stored it.
+`level` is TRACE, DEBUG, INFO, WARN or ERROR, here and in `txt`: the entry's
+level read in any case, by the words a text line's level is read by
+([file](sources.md#file)) and those of other loggers (`VERBOSE`, `NOTICE`,
+`CRIT`, `CRITICAL`, `ALERT`, `EMERG`, `PANIC` and the like); any other word,
+and an entry without one, print as INFO. Filters see the level as the source
+stored it.
 
 The key names and structure come from the `lixenwraith/log` formatter, not
 from LogWisp's configuration.
@@ -164,7 +166,9 @@ bytes, often invalid UTF-8, into its messages ([random](sources.md#random)).
 Entries that arrived over a chain link carry a `Node` label, written as a
 syslog-style prefix on the source (`trace` in `json`): `edge-01/app.log`.
 Entries without one show the bare source. There is no separate node key, which
-downstream parsers and grep patterns need to know.
+downstream parsers and grep patterns need to know. `raw` writes neither, and
+lw warns of a pipeline that writes chain peers' entries so
+([Chaining](chaining.md#node-identity)).
 
 ## Structured Fields
 
@@ -213,5 +217,5 @@ Relative cost, cheapest first: `raw` (passthrough) → `txt` (line assembly) →
 `json` (serialization). Sanitization adds a scan of the message; the `raw`
 policy skips it.
 
-The formatter reuses an internal buffer under a mutex, so a pipeline formats
-its entries one at a time.
+Each record is built in pooled scratch and the formatter keeps no state
+between entries, so a pipeline's sources format at once.
