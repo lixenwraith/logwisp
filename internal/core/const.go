@@ -8,7 +8,7 @@ import (
 )
 
 // Network is what a listener on, or a dialer to, host uses: tcp4 for an IPv4
-// literal or "" (the IPv4 wildcard, as the default 0.0.0.0), tcp6 for an IPv6
+// literal or "" (the IPv4 wildcard, as 0.0.0.0), tcp6 for an IPv6
 // literal, which Go binds IPv6-only, and tcp for a hostname, which resolves.
 func Network(host string) (string, error) {
 	addr, err := netip.ParseAddr(host)

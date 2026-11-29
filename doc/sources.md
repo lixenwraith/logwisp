@@ -68,12 +68,13 @@ Options, each as type and default:
   once the file has not grown for 2 s, and what is appended to it later is
   another entry.
 - A new watcher seeks to end-of-file. Positions live in memory only, so a
-  restart or a reload resumes from the current end of each file, and content
-  written meanwhile is not read. A file created while lw runs gets its watcher
+  restart, or a reload that rebuilds (a signal, or an edit beyond flows),
+  resumes from the current end of each file, and content written meanwhile
+  is not read. A file created while lw runs gets its watcher
   at the next scan, so what it gained before then, `check_interval_ms` at
   most, is not read either. `from = "start"` instead reads each file whole
   when its watcher is created, which a process writing beside LogWisp needs, at
-  the cost of replaying files already on disk at every restart and reload.
+  the cost of replaying files already on disk at every restart and rebuild.
   That read ends as lw starts: an `http` sink's stream opened later gets it
   only from the sink's `replay_lines`, and lw warns at start without one.
   Each file has its own watcher, so the lines of several files interleave in
@@ -280,7 +281,8 @@ Options, each as type and default:
 - `read_timeout_ms` (int, `300000`): time a connection may pass with nothing
   arriving, 5 minutes; `0` = none. An edge idle that long is disconnected and
   reconnects with its next entry.
-- `hello_timeout_ms` (int, `10000`): deadline for the hello preamble.
+- `hello_timeout_ms` (int, `10000`): deadline for the hello preamble, and
+  under `scram` for the whole login.
 - `trust_node` (bool, `true`): `false` overrides the sender's node label with
   its remote address. `auth.node_binding` `assert` or `force` takes over the
   connection label, and `force` the per-entry labels too
@@ -388,7 +390,9 @@ Options, each as type and default:
   certificate, a certificate that does not match the token's user, and a
   node-binding failure answer `403`. Both are distinct from the `400` used for
   protocol errors, so a sender can tell "not allowed" from "malformed batch".
-- A missing or mismatched `X-Logwisp-Protocol` header is rejected with `400`.
+- A missing or mismatched `X-Logwisp-Protocol` header, and an
+  `X-Logwisp-Node` label over 256 bytes or holding a control character, are
+  rejected with `400`.
 - With `acl.requests_per_second_per_client`, a request over the rate gets `429`
   with `Retry-After`; the sink retries it.
 - Batch acceptance is atomic: entries are published only after the body reads
@@ -398,10 +402,11 @@ Options, each as type and default:
   *line* inside an otherwise clean transfer is skipped and counted in
   `parse_errors`.
 - Success is `204 No Content` with `X-Logwisp-Accepted` set to the number of
-  entries ingested. A batch still in flight when the source stops, past its
+  entries decoded, those a full pipeline then drops (`dropped_entries`)
+  included. A batch still in flight when the source stops, past its
   2 s shutdown bound, gets `503`, which the sink retries.
 - Sessions are cached per remote host + authenticated identity, and recreated
-  after idle expiry: two peers sharing an address never share one.
+  after idle expiry: two identities sharing an address never share one.
   - The node label is the sender's to choose, so it is not in the key: a
     session shows the label of its first batch, each entry keeps its own.
   - The cache holds 65,536 sessions; a sender past them is ingested without

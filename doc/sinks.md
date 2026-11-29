@@ -257,7 +257,7 @@ Options, each as type and default:
   `Authorization: Bearer <token>`; a missing, invalid or expired token gets
   `401` with `WWW-Authenticate`, a certificate that does not match the token's
   user `403`. A stream is checked when it connects and outlives its token; a
-  reload ends it. `/auth` and every path under it are reserved.
+  rebuild ends it. `/auth` and every path under it are reserved.
 - With `auth.trusted_proxies` (proxy mode) the sink sits behind a site's
   TLS-terminating reverse proxy: only the proxies may connect, browsers log in
   through `/auth/login` or the site's own copy of `/auth/scram.js`, and stream
@@ -476,8 +476,9 @@ Options, each as type and default:
   closes and what is left is lost.
 - A source never writes once a link is up, so the sink watches each link: a
   line from the source is a refusal (a sink without `scram` facing a `scram`
-  source), logged at WARN as `Chain link refused`; EOF ends the link at once
-  instead of at the next failed write.
+  source), logged at WARN as `Chain link refused`; EOF closes the link at
+  once, so no entry is written into it and lost: the next write fails and
+  goes on a new link.
 - Because delivery blocks the sink's run loop during an outage, back-pressure
   surfaces as a full input queue and is counted by the pipeline as
   `total_dropped_by_sink`.
@@ -567,7 +568,8 @@ Options, each as type and default:
 
 ## Sink Statistics
 
-Every sink reports: `id`, `type`, `total_processed`, `active_connections`,
-`start_time`, `last_processed`, and a type-specific `details` map. The DEBUG
+Every sink reports: `id`, `type`, `total_processed`, `dropped_entries` (what
+dispatch dropped for it, its input full), `active_connections`, `start_time`,
+`last_processed`, and a type-specific `details` map. The DEBUG
 status report spreads `details` into each plugin's line, network sinks' with
 the [auth and acl keys](sources.md#source-statistics).

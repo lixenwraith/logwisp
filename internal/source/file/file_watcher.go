@@ -22,7 +22,6 @@ import (
 	"github.com/lixenwraith/log"
 )
 
-// WatcherInfo contains snapshot information about a file watcher's state
 type WatcherInfo struct {
 	Directory    string
 	Size         int64
@@ -166,12 +165,11 @@ func (w *fileWatcher) getInfo() WatcherInfo {
 	return info
 }
 
-// checkFile reads what the file has gained, whatever its inode or size. Where
-// an edit rewrote it, reading resumes after the newest line read that it still
-// holds; with none the place is lost: a file another watcher read goes on from
-// where that one got, any other is a rotation, read from the start. While the
-// line read last is missing and the file still changes, it is held, up to
-// settleChecks, so that a slow rewrite is judged once written.
+// checkFile reads what the file has gained, whatever its inode or size: after
+// a rewrite, past the newest line read it still holds; with none, from where
+// another watcher of the file got, or else from the start, as a rotation. A
+// file lacking the last line read that still changes is held up to
+// settleChecks, so a slow rewrite is judged once written.
 func (w *fileWatcher) checkFile() error {
 	info, err := w.dir.Load().Stat(w.name)
 	if w.held != nil && (err != nil || !os.SameFile(info, w.seen)) {

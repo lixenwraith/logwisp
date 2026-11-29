@@ -204,7 +204,7 @@
 # check_interval_ms = 100               # Directory rescan, at least 10; open files are polled every 100 ms
 ## raw = true never parses a line; with format type "raw" each line is relayed
 ## as written, except that empty lines are skipped, CRLF becomes LF and a line
-## over 1 MiB, or one still being written when read, is split.
+## over 1 MiB, or one left unterminated for 2 s, is split.
 # raw = false
 # from = "end"                          # end|start: where a newly found file is read from
 
@@ -239,7 +239,7 @@
 # buffer_size = 1000
 # max_connections = 0                   # 0 = unlimited
 # read_timeout_ms = 300000              # Idle deadline; 0 = none
-# hello_timeout_ms = 10000              # Protocol preamble deadline
+# hello_timeout_ms = 10000              # Hello deadline; under scram, the whole login
 # trust_node = true                     # false: label entries by remote address
 # [pipelines.plugin_sources.config.tls]
 # enabled = false
@@ -275,7 +275,7 @@
 # [pipelines.plugin_sources.config]
 # host = "127.0.0.1"                    # This machine only; "0.0.0.0" every IPv4 interface, "::" every IPv6 one
 # port = 9441                           # Required (example)
-# ingest_path = "/ingest"               # Must start with "/"; not "/auth"
+# ingest_path = "/ingest"               # Starts with "/", clean (one trailing "/" allowed), none of { } % ? #; not "/auth"
 # buffer_size = 1000
 # max_body_bytes = 8388608              # Per-request cap (8 MiB)
 # read_timeout_ms = 30000
@@ -472,7 +472,7 @@
 # [pipelines.plugin_sinks.config]
 # host = "aggregator.example.org"       # Required (example); an IPv6 literal bare, e.g. "2001:db8::1"
 # port = 9441                           # Required (example)
-# ingest_path = "/ingest"               # Must start with "/"; not "/auth"
+# ingest_path = "/ingest"               # Starts with "/", clean (one trailing "/" allowed), none of { } % ? #; not "/auth"
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
 # max_batch_count = 100
