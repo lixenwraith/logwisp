@@ -718,15 +718,17 @@ shows the mode as `certificate=independent`, or as the bound field, such as
 ### Tokens
 
 The `http` sink and `http_chain` source answer a login at `POST /auth` with a
-bearer token: an HS256 JWT valid for `token_lifetime_ms` (default 15 minutes)
-and signed with a key drawn when the plugin is built, so **every rebuild
-revokes every token**: `SIGHUP`, or an edit beyond the flows (an edit of flows
-alone swaps them in place, and a rejected reload keeps the running service,
-both with their tokens). A
-missing, invalid or expired token gets `401` with `WWW-Authenticate: Bearer
-realm="logwisp"`. An SSE stream is checked when it connects and then outlives
-its token; a rebuild ends it. TCP has no tokens: each connection runs its own
-exchange.
+bearer token: 256 random bits, opaque, valid for `token_lifetime_ms` (default
+15 minutes). The plugin keeps only its SHA-256, with the user and a monotonic
+expiry, in a table built with the plugin, so **every rebuild revokes every
+token**: `SIGHUP`, or an edit beyond the flows (an edit of flows alone swaps
+them in place, and a rejected reload keeps the running service, both with their
+tokens). The table holds 65,536 live tokens, 4,096 of one user's; past them a
+login answers `busy` (`503`, counting `auth_busy`), and a renewing `http_chain`
+sink keeps its token until it expires. A missing, unknown or expired token gets
+`401` with `WWW-Authenticate: Bearer realm="logwisp"`. An SSE stream is checked
+when it connects and then outlives its token; a rebuild ends it. TCP has no
+tokens: each connection runs its own exchange.
 
 ### Throttling
 
@@ -853,7 +855,7 @@ Trade-offs:
   pass TLS through instead (TCP or SNI routing), with a
   [PROXY header](#proxy-protocol) so each client keeps its own throttling
   budget.
-- One process per HTTP address. Handshake state and the token key live in one
+- One process per HTTP address. Handshake state and tokens live in one
   instance, so behind a balancer the proof or the token can reach an instance
   that never saw the login.
 - Browsers log in only to an `http` sink in proxy mode, below; elsewhere use
@@ -907,9 +909,7 @@ location /logs/ {
   accept it or a bearer token, so `new EventSource("/logs/stream")` works on any
   page of the site, beside the site's own Basic auth too, and `lw auth token
   --unbound` keeps working. `POST /auth` with `{"logout": true}` clears the
-  cookie and revokes the token until it expires; with 65,536 logged-out
-  tokens remembered, or 4,096 of the user's, it answers `busy` (`503`,
-  counting `auth_busy`) and the token lives out its lifetime. `/auth` takes only
+  cookie and revokes the token. `/auth` takes only
   `application/json`, which a cross-origin page cannot send without a preflight.
 - **Private windows.** Private or incognito windows keep cookies in memory,
   apart from normal windows: they sign in on their own, and the session ends at

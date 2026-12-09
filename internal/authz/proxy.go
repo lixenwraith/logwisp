@@ -1,15 +1,12 @@
 package authz
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/lixenwraith/logwisp/internal/config"
 	"github.com/lixenwraith/logwisp/internal/netacl"
@@ -20,28 +17,12 @@ import (
 // SessionCookie carries a browser's token in proxy mode
 const SessionCookie = "logwisp_session"
 
-// Logged-out tokens remembered until they expire, a sixteenth for each user:
-// one account's logins, which a success refunds, cannot take the whole list
-const (
-	maxRevoked = 65536
-	userShare  = maxRevoked / 16
-)
-
 // proxyMode is an http sink behind TLS-terminating reverse proxies: only they
 // may connect, X-Forwarded-For names the client, logins are unbound (logwisp
 // holds no certificate the browser sees) and sessions may be cookies.
 type proxyMode struct {
 	trusted   []netip.Prefix
 	plaintext bool // no tls on the hop from the proxies
-	mu        sync.Mutex
-	revoked   map[[32]byte]revocation
-	byUser    map[string]int // revoked tokens a user holds
-	firstOut  time.Time      // no revoked token expires before; a full list is not rescanned until then
-}
-
-type revocation struct {
-	until time.Time
-	user  string
 }
 
 func parseProxies(entries []string) (*proxyMode, error) {
@@ -114,50 +95,6 @@ func (m *proxyMode) client(peer string, h http.Header) (netip.Addr, error) {
 	return client, nil
 }
 
-func (m *proxyMode) revoke(token, user string, until time.Time) bool {
-	key := sha256.Sum256([]byte(token))
-	now := time.Now()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.revoked[key]; ok {
-		return true // a repeated logout: the token needs no room, or a scan
-	}
-	if m.revoked == nil {
-		m.revoked, m.byUser = make(map[[32]byte]revocation), make(map[string]int)
-	}
-	full := func() bool { return len(m.revoked) >= maxRevoked || m.byUser[user] >= userShare }
-	if full() && now.After(m.firstOut) {
-		m.firstOut = until
-		for k, r := range m.revoked {
-			if now.After(r.until) {
-				delete(m.revoked, k)
-				if m.byUser[r.user]--; m.byUser[r.user] == 0 {
-					delete(m.byUser, r.user)
-				}
-			} else if r.until.Before(m.firstOut) {
-				m.firstOut = r.until
-			}
-		}
-	}
-	if full() {
-		return false
-	}
-	m.revoked[key] = revocation{until, user}
-	m.byUser[user]++
-	if until.Before(m.firstOut) {
-		m.firstOut = until
-	}
-	return true
-}
-
-func (m *proxyMode) isRevoked(token string) bool {
-	key := sha256.Sum256([]byte(token))
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	_, ok := m.revoked[key]
-	return ok
-}
-
 // BehindProxy reports proxy mode (auth.trusted_proxies on an http sink)
 func (p *Policy) BehindProxy() bool {
 	return p != nil && p.listener != nil && p.listener.proxy != nil
@@ -213,21 +150,13 @@ func sessionCookie(token string, maxAge int) *http.Cookie {
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode}
 }
 
-// logout clears the cookie and revokes a valid presented token until it
-// expires. It answers on /auth itself: a clearing cookie set from another path
-// would default to another Path and miss the login cookie.
+// logout clears the cookie and ends the presented token's session. It answers
+// on /auth itself: a clearing cookie set from another path would default to
+// another Path and miss the login cookie.
 func (p *Policy) logout(w http.ResponseWriter, r *http.Request) error {
-	l := p.listener
 	http.SetCookie(w, sessionCookie("", -1))
-	token, err := p.presentedToken(r)
-	var user string
-	if err == nil {
-		user, _, err = l.tokens.ValidateToken(token)
-	}
-	if err == nil && !l.proxy.revoke(token, user, time.Now().Add(l.lifetime)) {
-		l.busy.Add(1)
-		writeJSON(w, http.StatusServiceUnavailable, authStep{Error: "busy"})
-		return fmt.Errorf("auth: logout revocation list full for %q; the token stays valid until it expires", user)
+	if token, err := p.presentedToken(r); err == nil {
+		p.listener.sessions.end(token)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

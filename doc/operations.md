@@ -86,8 +86,8 @@ What reload does *not* do:
   - The listening sockets stay bound: a client connecting during the rebuild
     waits in the backlog for the new service. An address the new configuration
     drops closes once that service runs.
-- Keep bearer tokens, unless it only swaps flows. Each rebuild draws a new
-  token key, so every token is revoked: run `lw auth token` again, and
+- Keep bearer tokens, unless it only swaps flows. Each rebuild starts an
+  empty token table, so every token is revoked: run `lw auth token` again, and
   browser viewers log in again.
 - Notice rotated certificates on its own: certificate files are read at plugin
   construction and `auto_reload` watches only the configuration file, so
