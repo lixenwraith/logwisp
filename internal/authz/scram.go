@@ -394,7 +394,7 @@ func ask(path, user string, generate bool) ([]byte, error) {
 type scramListener struct {
 	creds    *Credentials
 	cb       []byte    // SHA-256 of this listener's certificate, the channel binding; nil behind proxies
-	tokens   *auth.JWT // HTTP listeners; a per-instance key, so a reload revokes every token
+	sessions *sessions // HTTP listeners
 	lifetime time.Duration
 	proxy    *proxyMode
 	server   atomic.Pointer[auth.ScramServer]
@@ -443,12 +443,7 @@ func (p *Policy) compileSCRAM(o *config.AuthOptions, tlsCfg *tls.Config) error {
 		if o.TokenLifetimeMS > 0 {
 			l.lifetime = time.Duration(o.TokenLifetimeMS) * time.Millisecond
 		}
-		key := make([]byte, 32)
-		rand.Read(key)
-		if l.tokens, err = auth.NewJWT(key, auth.WithIssuer("logwisp"),
-			auth.WithTokenLifetime(l.lifetime), auth.WithLeeway(0)); err != nil {
-			return err
-		}
+		l.sessions = newSessions(l.lifetime)
 	}
 	p.listener = l
 	p.secrets = append(p.secrets, secret)
@@ -634,7 +629,7 @@ func (p *Policy) exchangeTCP(a *Admission, cs *tls.ConnectionState) (Identity, [
 // returns the identity of a completed login, or the refusal, for the
 // plugin's log; other steps return neither.
 func (p *Policy) ServeAuth(w http.ResponseWriter, r *http.Request) (Identity, error) {
-	if p == nil || p.listener == nil || p.listener.tokens == nil {
+	if p == nil || p.listener == nil || p.listener.sessions == nil {
 		http.NotFound(w, r)
 		return Identity{}, nil
 	}
@@ -691,12 +686,11 @@ func (p *Policy) ServeAuth(w http.ResponseWriter, r *http.Request) (Identity, er
 			writeJSON(w, status, authStep{Error: public})
 			return Identity{}, err
 		}
-		// sid tells apart the logins of one user within a second, whose claims
-		// are otherwise alike: one logout must not end another's session
-		token, err := l.tokens.GenerateToken(final.Username, map[string]any{"sid": rand.Text()})
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, authStep{Error: "token unavailable"})
-			return Identity{}, err
+		token, ok := l.sessions.issue(final.Username)
+		if !ok {
+			l.busy.Add(1)
+			writeJSON(w, http.StatusServiceUnavailable, authStep{Error: "busy"})
+			return Identity{}, fmt.Errorf("auth: no room for another session of %q", final.Username)
 		}
 		answer := authStep{Final: &final, ExpiresIn: int64(l.lifetime / time.Second)}
 		if cookie {
@@ -714,7 +708,7 @@ func (p *Policy) ServeAuth(w http.ResponseWriter, r *http.Request) (Identity, er
 
 func (p *Policy) authorizeToken(r *http.Request) (Identity, int, error) {
 	l := p.listener
-	if l.tokens == nil {
+	if l.sessions == nil {
 		p.rejected.Add(1)
 		return Identity{}, http.StatusUnauthorized, fmt.Errorf("%w: no token issuer on this listener", ErrRefused)
 	}
@@ -726,13 +720,10 @@ func (p *Policy) authorizeToken(r *http.Request) (Identity, int, error) {
 		p.rejected.Add(1)
 		return Identity{}, http.StatusUnauthorized, fmt.Errorf("%w: %w", ErrRefused, err)
 	}
-	user, _, err := l.tokens.ValidateToken(token)
-	if err == nil && l.proxy != nil && l.proxy.isRevoked(token) {
-		err = errors.New("token ended by logout")
-	}
-	if err != nil {
+	user, ok := l.sessions.user(token)
+	if !ok {
 		p.rejected.Add(1)
-		return Identity{}, http.StatusUnauthorized, fmt.Errorf("%w: bearer %w", ErrRefused, err)
+		return Identity{}, http.StatusUnauthorized, fmt.Errorf("%w: bearer token names no live session", ErrRefused)
 	}
 	if err := p.bindCertificate(r.TLS, user); err != nil {
 		p.rejected.Add(1)
@@ -746,7 +737,7 @@ func (l *scramListener) stats(d map[string]any) {
 	d["auth_throttled"] = l.throttled.Load()
 	d["auth_busy"] = l.busy.Load()
 	d["auth_binding_mismatch"] = l.bindingMismatch.Load()
-	if l.tokens != nil {
+	if l.sessions != nil {
 		d["auth_token_lifetime_ms"] = l.lifetime.Milliseconds()
 	}
 	if l.proxy != nil {

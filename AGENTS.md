@@ -184,7 +184,7 @@ change touches.
 - A plugin starts goroutines in `Start`, never in its constructor (the SCRAM
   server too: `Policy.Start`/`Close`): a rejected reload discards constructed
   plugins without calling `Stop`. Reload is the only rotation path for
-  certificates, credentials and token keys.
+  certificates and credentials.
 - The chain `Hello` is the protocol's extension point: optional fields only (old
   peers ignore unknown JSON); anything a peer must understand bumps
   `chain.ProtocolVersion`.

@@ -39,10 +39,12 @@ jobs:
         with:
           node-version: 22
       # "chromium" fetches the headless shell and full Chromium, which the
-      # cookie-blocking profile needs; the driver's require reads NODE_PATH
+      # cookie-blocking profile needs; the driver's require reads NODE_PATH. A
+      # runner whose apt reached no Ubuntu archive fails --with-deps: the image's
+      # own libraries run Chromium, and the last step requires that it ran
       - run: |
           npm i -g playwright
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium || npx playwright install chromium
           echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
       - run: make build
       - run: make e2e 2>&1 | tee "$RUNNER_TEMP/e2e.out"

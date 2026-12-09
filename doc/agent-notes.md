@@ -30,10 +30,13 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   same output means only comments changed. A tag's `help:` is code to that
   check, and shows in `lw --schema`, the TUI and the website.
 - What a plugin's construction brings goes with a rebuild, not every reload:
-  a new token key, ended streams and connections, files read again per `from`,
+  revoked tokens, ended streams and connections, files read again per `from`,
   startup warnings. A watched edit of flows alone swaps them and keeps it all.
 - A tag the proxy still answers "not found" for is fetched from git with
   `GOPROXY=direct GONOSUMDB=<module> go mod download -json <module>@<tag>`,
   whose `Sum` and `GoModSum` are the `go.sum` lines the proxy and
   sum.golang.org serve once they have it; `GOSUMDB=off` would also stop the
   toolchain download from verifying.
+- An `e2e` job that fails in its playwright step, before any script runs, is
+  the runner, not the change: its apt lines show whether it reached the Ubuntu
+  archive, and an image build that failed once installs on the next run.

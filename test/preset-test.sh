@@ -181,7 +181,12 @@ if command -v script >/dev/null && command -v setsid >/dev/null; then
 	wait_until 10 eval '(( $(generated) >= 300 ))'
 	check "an edge given the generated password delivers every line ($(generated))" "$(( $(generated) == 300 ))"
 	token=$(pw "$GEN" | script -qefc "$(printf '%q ' "$BIN" auth token --url https://127.0.0.1:15898 -u gen --pin-sha256 "$GEN_PIN")" /dev/null | tr -d '\r' | tail -1)
-	check "lw auth token asks on the terminal without --password-file" "$([[ $token =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] && echo 1 || echo 0)"
+	# Ingest authorizes before it reads the batch: the token it issued gets as
+	# far as the missing protocol header (400), any other token no further (401)
+	ingest() { curl -sk --pinnedpubkey "$GEN_PIN" -o /dev/null -w '%{http_code}' -X POST \
+		-H @<(printf 'Authorization: Bearer %s\n' "$1") https://127.0.0.1:15898/ingest; }
+	check "lw auth token asks on the terminal without --password-file, for a live token" \
+		"$([[ $(ingest "$token") == 400 && $(ingest "x$token") == 401 ]] && echo 1 || echo 0)"
 else
 	skip "the terminal checks: no script(1) or setsid(1)"
 fi
