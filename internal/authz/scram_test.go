@@ -555,6 +555,48 @@ func TestHTTPTokenFlow(t *testing.T) {
 	}
 }
 
+// Outside proxy mode a listener reads no cookie: a live session's token names
+// its user as a bearer and nobody in the session cookie
+func TestACookieIsReadOnlyBehindProxies(t *testing.T) {
+	f := newFixture(t)
+	l := f.listener(t, config.AuthOptions{}, f.serverTLS, config.Listener, HTTP)
+	srv, _ := f.httpListener(t, l, f.serverTLS)
+	d := f.dialer(t, "edge-01", "edge-01-secret")
+	client := f.httpClient(d)
+	issued, err := d.Token(t.Context(), client, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asBearer := get(t, client, srv.URL+"/protected", func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+issued) })
+	inCookie := get(t, client, srv.URL+"/protected", func(r *http.Request) { r.AddCookie(&http.Cookie{Name: SessionCookie, Value: issued}) })
+	if asBearer.StatusCode != http.StatusOK || inCookie.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("as a bearer %d, in the cookie %d", asBearer.StatusCode, inCookie.StatusCode)
+	}
+}
+
+// A login past a user's share of the sessions is answered busy, a 503 the
+// dialer takes as put off, and issues nothing; another user's is taken
+func TestALoginPastTheSessionsIsAnsweredBusy(t *testing.T) {
+	f := newFixture(t)
+	l := f.listener(t, config.AuthOptions{}, f.serverTLS, config.Listener, HTTP)
+	srv, _ := f.httpListener(t, l, f.serverTLS)
+	for range sessionShare {
+		if _, ok := l.listener.sessions.Issue("edge-01"); !ok {
+			t.Fatal("a session within the share was refused")
+		}
+	}
+	d := f.dialer(t, "edge-01", "edge-01-secret")
+	_, err := d.Token(t.Context(), f.httpClient(d), srv.URL)
+	var later putOff
+	if !errors.As(err, &later) || !strings.Contains(err.Error(), "busy") || l.listener.busy.Load() != 1 {
+		t.Fatalf("a login past the share: %v, busy %d", err, l.listener.busy.Load())
+	}
+	other := f.dialer(t, "edge-02", "edge-02-secret")
+	if _, err := other.Token(t.Context(), f.httpClient(other), srv.URL); err != nil {
+		t.Fatalf("another user's login: %v", err)
+	}
+}
+
 // A server that cannot sign the final message with the user's verifier gets
 // no token stored, whatever token it offers.
 func TestForgedFinalYieldsNoToken(t *testing.T) {
@@ -953,4 +995,62 @@ func TestPutOffRenewalKeepsTheValidToken(t *testing.T) {
 	if _, err := prepare(true); err == nil {
 		t.Fatal("an expired token was kept after a put-off renewal")
 	}
+}
+
+// Whatever body /auth is sent, it answers one of its statuses and, no proof
+// of a password being in the corpus, names nobody and issues no token
+func FuzzAuthIssuesNothingWithoutAProof(f *testing.F) {
+	creds, err := (&Credentials{DecoyKey: bytes.Repeat([]byte{1}, 32),
+		Users: []*auth.Credential{{Username: "edge-01", Salt: make([]byte, 16), ArgonTime: 1, ArgonMemory: 64, ArgonThreads: 1,
+			StoredKey: make([]byte, 32), ServerKey: make([]byte, 32)}}}).Marshal()
+	if err != nil {
+		f.Fatal(err)
+	}
+	path := filepath.Join(f.TempDir(), "users.toml")
+	testutil.WriteFile(f, path, string(creds))
+	p, err := New(&config.AuthOptions{Type: MethodSCRAM, CredentialsFile: path, TrustedProxies: []string{"127.0.0.1"}},
+		nil, nil, config.Listener, HTTP)
+	if err != nil {
+		f.Fatal(err)
+	}
+	if err := p.Start(); err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(p.Close)
+	for _, seed := range []string{
+		`{"logwisp":1,"scram":{"username":"edge-01","client_nonce":"n"}}`,
+		`{"proof":{"full_nonce":"nAAAA","client_proof":"AAAA"},"binding":"QUFBQQ==","session":"cookie"}`,
+		`{"logout":true}`, `{"session":"token"}`, `{"logwisp":2,"scram":{}}`, `{`, ``,
+	} {
+		f.Add([]byte(seed))
+	}
+	f.Fuzz(func(t *testing.T, body []byte) {
+		r := httptest.NewRequest(http.MethodPost, chain.AuthPath, bytes.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:5000"
+		r.Header.Set("X-Forwarded-For", "203.0.113.7")
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		id, _ := p.ServeAuth(rec, r)
+		var step authStep
+		json.Unmarshal(rec.Body.Bytes(), &step)
+		switch rec.Code {
+		case http.StatusOK:
+			if step.Challenge == nil {
+				t.Fatalf("200 without a challenge: %s", rec.Body)
+			}
+		case http.StatusNoContent, http.StatusBadRequest, http.StatusUnauthorized, http.StatusRequestEntityTooLarge,
+			http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		default:
+			t.Fatalf("status %d", rec.Code)
+		}
+		if id.Name != "" || step.Token != "" || step.Final != nil {
+			t.Fatalf("a login without a proof: %+v, %s", id, rec.Body)
+		}
+		for _, c := range rec.Result().Cookies() {
+			if c.Value != "" {
+				t.Fatalf("a session cookie without a proof: %v", c)
+			}
+		}
+	})
 }

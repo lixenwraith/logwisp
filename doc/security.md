@@ -725,8 +725,9 @@ token**: `SIGHUP`, or an edit beyond the flows (an edit of flows alone swaps
 them in place, and a rejected reload keeps the running service, both with their
 tokens). The table holds 65,536 live tokens, 4,096 of one user's; past them a
 login answers `busy` (`503`, counting `auth_busy`), and a renewing `http_chain`
-sink keeps its token until it expires. A missing, unknown or expired token gets
-`401` with `WWW-Authenticate: Bearer realm="logwisp"`. An SSE stream is checked
+sink keeps its token until it expires. A missing, unknown or expired token, or
+one shown twice (two `Authorization` headers, two session cookies), gets `401`
+with `WWW-Authenticate: Bearer realm="logwisp"`. An SSE stream is checked
 when it connects and then outlives its token; a rebuild ends it. TCP has no
 tokens: each connection runs its own exchange.
 

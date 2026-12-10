@@ -29,6 +29,8 @@ import (
 	"github.com/lixenwraith/logwisp/internal/tlsx"
 
 	"github.com/lixenwraith/auth"
+	"github.com/lixenwraith/auth/bearer"
+	"github.com/lixenwraith/auth/token"
 	"github.com/lixenwraith/toml"
 	"golang.org/x/term"
 )
@@ -43,6 +45,11 @@ const (
 	limitBurst   = 10 // failed or abandoned exchanges per address before throttling
 	limitRate    = 1  // per second
 	limitPending = 4  // unfinished exchanges per address; a /48's, 1/16 of the server's
+
+	// Live sessions an HTTP listener holds, a sixteenth for each user: one
+	// account's logins, which a success refunds, cannot take the whole table
+	maxSessions  = 65536
+	sessionShare = maxSessions / 16
 )
 
 // The dialer's floor on the Argon2 cost a server may ask for, its ceiling
@@ -393,8 +400,8 @@ func ask(path, user string, generate bool) ([]byte, error) {
 
 type scramListener struct {
 	creds    *Credentials
-	cb       []byte    // SHA-256 of this listener's certificate, the channel binding; nil behind proxies
-	sessions *sessions // HTTP listeners
+	cb       []byte       // SHA-256 of this listener's certificate, the channel binding; nil behind proxies
+	sessions *token.Table // HTTP listeners; the instance's own, so a rebuild ends every session
 	lifetime time.Duration
 	proxy    *proxyMode
 	server   atomic.Pointer[auth.ScramServer]
@@ -443,7 +450,7 @@ func (p *Policy) compileSCRAM(o *config.AuthOptions, tlsCfg *tls.Config) error {
 		if o.TokenLifetimeMS > 0 {
 			l.lifetime = time.Duration(o.TokenLifetimeMS) * time.Millisecond
 		}
-		l.sessions = newSessions(l.lifetime)
+		l.sessions = token.NewTable(l.lifetime, maxSessions, sessionShare)
 	}
 	p.listener = l
 	p.secrets = append(p.secrets, secret)
@@ -686,7 +693,7 @@ func (p *Policy) ServeAuth(w http.ResponseWriter, r *http.Request) (Identity, er
 			writeJSON(w, status, authStep{Error: public})
 			return Identity{}, err
 		}
-		token, ok := l.sessions.issue(final.Username)
+		issued, ok := l.sessions.Issue(final.Username)
 		if !ok {
 			l.busy.Add(1)
 			writeJSON(w, http.StatusServiceUnavailable, authStep{Error: "busy"})
@@ -694,9 +701,9 @@ func (p *Policy) ServeAuth(w http.ResponseWriter, r *http.Request) (Identity, er
 		}
 		answer := authStep{Final: &final, ExpiresIn: int64(l.lifetime / time.Second)}
 		if cookie {
-			http.SetCookie(w, sessionCookie(token, int(l.lifetime/time.Second)))
+			http.SetCookie(w, bearer.Cookie(SessionCookie, "", issued, l.lifetime))
 		} else {
-			answer.Token = token
+			answer.Token = issued
 		}
 		writeJSON(w, http.StatusOK, answer)
 		return Identity{Name: final.Username, Method: MethodSCRAM}, nil
@@ -715,12 +722,12 @@ func (p *Policy) authorizeToken(r *http.Request) (Identity, int, error) {
 	if _, err := p.ClientAddr(r); err != nil {
 		return Identity{}, http.StatusForbidden, err
 	}
-	token, err := p.presentedToken(r)
+	shown, err := p.presentedToken(r)
 	if err != nil {
 		p.rejected.Add(1)
 		return Identity{}, http.StatusUnauthorized, fmt.Errorf("%w: %w", ErrRefused, err)
 	}
-	user, ok := l.sessions.user(token)
+	user, ok := l.sessions.Subject(shown)
 	if !ok {
 		p.rejected.Add(1)
 		return Identity{}, http.StatusUnauthorized, fmt.Errorf("%w: bearer token names no live session", ErrRefused)
@@ -785,8 +792,10 @@ func (p *Policy) Unbind() {
 	}
 }
 
+// client proves this dialer within its cost band, the floor to twice it
 func (d *scramDialer) client() *auth.ScramClient {
-	return auth.NewScramClient(d.username, d.password, auth.WithMinArgonCost(minArgonTime, minArgonMemory))
+	return auth.NewScramClient(d.username, d.password,
+		auth.WithMinArgonCost(minArgonTime, minArgonMemory), auth.WithMaxArgonCost(2*minArgonTime, 2*minArgonMemory))
 }
 
 // exchangeTCP runs the dialer side on conn; nothing is trusted until the
@@ -838,15 +847,15 @@ func (d *scramDialer) exchangeTCP(conn net.Conn, r *bufio.Reader, node string) (
 	return d.verifyFinal(c, step)
 }
 
-// answer proves the dialer to a challenge costing at least its floor, below
-// which a rogue server gets a cheaply guessable proof, and at most twice it,
-// above which the server spends the dialer's memory and time
+// answer proves the dialer to a challenge within its client's cost band:
+// below the floor a rogue server gets a cheaply guessable proof, above twice
+// it the server spends the dialer's memory and time
 func answer(c *auth.ScramClient, ch auth.ServerFirstMessage, bind auth.ExchangeOption) (auth.ClientFinalRequest, error) {
-	if ch.ArgonTime > 2*minArgonTime || ch.ArgonMemory > 2*minArgonMemory {
-		return auth.ClientFinalRequest{}, fmt.Errorf("%w: %w: t=%d, %d KiB, over this dialer's t=%d, %d KiB",
-			ErrRefused, auth.ErrSCRAMParamsTooLarge, ch.ArgonTime, ch.ArgonMemory, 2*minArgonTime, 2*minArgonMemory)
-	}
 	proof, err := c.ProcessServerFirstMessage(ch, bind)
+	if errors.Is(err, auth.ErrSCRAMParamsTooLarge) {
+		err = fmt.Errorf("%w: t=%d, %d KiB, over this dialer's t=%d, %d KiB",
+			err, ch.ArgonTime, ch.ArgonMemory, 2*minArgonTime, 2*minArgonMemory)
+	}
 	if err != nil {
 		return proof, fmt.Errorf("%w: %w", ErrRefused, err)
 	}
@@ -866,7 +875,7 @@ func (d *scramDialer) verifyFinal(c *auth.ScramClient, step authStep) error {
 // Token logs in over HTTP and returns a fresh bearer token: for the CLI, and
 // behind Prepare. The certificate of the first answer is pinned before the
 // proof is sent, so neither the proof nor the token reaches another server.
-func (p *Policy) Token(ctx context.Context, client *http.Client, baseURL string) (token string, err error) {
+func (p *Policy) Token(ctx context.Context, client *http.Client, baseURL string) (issued string, err error) {
 	if p == nil || p.dialer == nil {
 		return "", fmt.Errorf("auth: tokens need type %q on a dialer", MethodSCRAM)
 	}
