@@ -11,7 +11,7 @@ import (
 	"github.com/lixenwraith/logwisp/internal/config"
 	"github.com/lixenwraith/logwisp/internal/netacl"
 
-	"github.com/lixenwraith/auth"
+	"github.com/lixenwraith/auth/bearer"
 )
 
 // SessionCookie carries a browser's token in proxy mode
@@ -121,42 +121,30 @@ func (p *Policy) ClientAddr(r *http.Request) (string, error) {
 }
 
 // presentedToken is the bearer token or, in proxy mode, the session cookie.
-// There another scheme, such as the site's own Basic auth, leaves the cookie
-// in charge.
+// That cookie sets no Path: it defaults to the directory of /auth, the mount
+// point behind any proxy prefix, so stream and status receive it.
 func (p *Policy) presentedToken(r *http.Request) (string, error) {
-	h := r.Header.Get("Authorization")
-	if scheme, _, _ := strings.Cut(h, " "); p.BehindProxy() && !strings.EqualFold(scheme, "Bearer") {
-		h = ""
-	}
-	if h != "" {
-		token, err := auth.ParseBearerToken(h)
-		if err != nil {
-			return "", errors.New("malformed bearer token")
-		}
-		return token, nil
-	}
+	cookie := ""
 	if p.BehindProxy() {
-		if c, err := r.Cookie(SessionCookie); err == nil && c.Value != "" {
-			return c.Value, nil
-		}
+		cookie = SessionCookie
 	}
-	return "", errors.New("no bearer token")
-}
-
-// sessionCookie sets no Path: it defaults to the directory of /auth, which is
-// the mount point behind any proxy prefix, so stream and status receive it.
-func sessionCookie(token string, maxAge int) *http.Cookie {
-	return &http.Cookie{Name: SessionCookie, Value: token, MaxAge: maxAge,
-		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode}
+	shown, err := bearer.Token(r, cookie)
+	switch {
+	case errors.Is(err, bearer.ErrNoToken):
+		return "", errors.New("no bearer token")
+	case err != nil:
+		return "", errors.New("malformed bearer token")
+	}
+	return shown, nil
 }
 
 // logout clears the cookie and ends the presented token's session. It answers
 // on /auth itself: a clearing cookie set from another path would default to
 // another Path and miss the login cookie.
 func (p *Policy) logout(w http.ResponseWriter, r *http.Request) error {
-	http.SetCookie(w, sessionCookie("", -1))
-	if token, err := p.presentedToken(r); err == nil {
-		p.listener.sessions.end(token)
+	http.SetCookie(w, bearer.Cookie(SessionCookie, "", "", 0))
+	if shown, err := p.presentedToken(r); err == nil {
+		p.listener.sessions.End(shown)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

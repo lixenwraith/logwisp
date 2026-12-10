@@ -1,5 +1,5 @@
-github.com/lixenwraith/auth v0.6.0 h1:ds6Aw+Ir2mJgJbLE9du2cdXOzTkdH/10/dk1IvhVNwQ=
-github.com/lixenwraith/auth v0.6.0/go.mod h1:LwbKZR4Ua2YhXVdmrsthjEfj4ZRBOTHc2vlXzZxOtck=
+github.com/lixenwraith/auth v0.7.0 h1:2IGLFzU7Z2HOnTJ5obRaKq1cPfxDcAtpRFb0pnIX0Cg=
+github.com/lixenwraith/auth v0.7.0/go.mod h1:LwbKZR4Ua2YhXVdmrsthjEfj4ZRBOTHc2vlXzZxOtck=
 github.com/lixenwraith/color v0.1.8 h1:zlkL0xoyS/UNH/4AQNoOgFrC0Uzapver0onF+k6xC98=
 github.com/lixenwraith/color v0.1.8/go.mod h1:L/I3Vxp6pqslAIzWyZGgKCm2lyStHCA4vKaUoMUm7bU=
 github.com/lixenwraith/config v0.3.1 h1:gi1AhNqWecRstSmeEN1QrNvBxbq33fJSLiJQaffXzZs=

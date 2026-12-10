@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -302,4 +303,45 @@ func TestPaddedForwardedForCostsNoMore(t *testing.T) {
 	if one, padded := allocs("203.0.113.7"), allocs(strings.Repeat("198.51.100.1, ", 4096)+"203.0.113.7"); padded > one {
 		t.Fatalf("a padded header allocates %v times a call, one hop %v", padded, one)
 	}
+}
+
+// Whatever a proxy forwards, the client is the rightmost hop no trusted proxy
+// vouches for, or the leftmost when each is one; a malformed or zoned hop met
+// on the way there refuses the request, and what lies left of the client,
+// which is the client's own claim, is never read
+func FuzzForwardedClientIsTheRightmostHopNoProxyVouchesFor(f *testing.F) {
+	m, err := parseProxies([]string{"127.0.0.1", "10.0.0.0/8", "2001:db8::/32"})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add("203.0.113.7", "")
+	f.Add("198.51.100.1, 203.0.113.7", "10.0.0.2")
+	f.Add("10.0.0.1,10.0.0.2", "2001:db8::1")
+	f.Add("not an address, 203.0.113.7", "fe80::1%eth0")
+	f.Add(" , ,", ",")
+	f.Fuzz(func(t *testing.T, first, second string) {
+		got, err := m.client("127.0.0.1", http.Header{"X-Forwarded-For": {first, second}, "X-Forwarded-Proto": {"https"}})
+		var hops []string
+		for _, value := range []string{first, second} {
+			for hop := range strings.SplitSeq(value, ",") {
+				if hop = strings.TrimSpace(hop); hop != "" {
+					hops = append(hops, hop)
+				}
+			}
+		}
+		var want netip.Addr
+		for i := len(hops) - 1; i >= 0; i-- {
+			addr, ok := netacl.ParseHost(hops[i])
+			if !ok || addr.Zone() != "" {
+				want = netip.Addr{}
+				break
+			}
+			if want = addr; !m.trusts(addr) {
+				break
+			}
+		}
+		if got != want || (err == nil) != want.IsValid() {
+			t.Fatalf("X-Forwarded-For %q, %q: client %v, %v; want %v", first, second, got, err, want)
+		}
+	})
 }
