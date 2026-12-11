@@ -1,83 +1,169 @@
 # To Do
 
-Planned work, in order of priority. Each item names what to build, how it fits
-the existing seams, and how to verify it. Finished items move to the design doc
-they belong to.
+Planned work. Each item states what remains and the smallest thing that would
+close it. Finished items move to the design doc they belong to, and a gap
+deferred there stays in that doc's "Not Implemented" list.
 
-## 1. Packaging: AUR, FreeBSD ports, Debian
+Priorities: P0 blocks a release, P1 is wanted next, P2 is convenient follow-up,
+and P3 is an idea.
+
+A status says who may move an item now, or what it waits on:
+
+- `to review`: an item's first state. Its priority is a first guess and its
+  next step is not chosen; the maintainer's review sets both.
+- `ongoing`: begun, on a branch or in rounds of checks.
+- `planned`: wanted next and ready to start; the maintainer's.
+- `open to contribution`: anyone may take it. The fix is named and nothing in
+  it is left to choose, it touches this repository alone, and a reviewer can
+  judge it from the diff, its test and CI.
+- `needs decision`: waits on the maintainer's choice, which the item names.
+- `on hold`: waits on what the item names: a prerequisite or an outside event.
+- `backlog`: wanted, with nobody on it and nothing scheduled.
+
+Only `open to contribution` invites an outside pull request
+([Contributing](../CONTRIBUTING.md)); ask in an issue before taking any other.
+A change that starts, decides or unblocks an item sets its status, and one that
+lands it deletes it.
+
+## Packaging
 
 [Installation](installation.md#packaging-status) lists what is in place. The
 `lw` name is free in Arch (official repositories and AUR), Ubuntu 24.04 and
 26.04, and the FreeBSD 15.1 ports tree; `go install`, FreeBSD's
 `USES=go:modules` and Debian's dh-golang expect the module path
-`github.com/lixenwraith/logwisp`.
+`github.com/lixenwraith/logwisp`. Both recipes download the tagged source of
+the version they name (`pkgver`, `DISTVERSION`), which the commit tagged sets
+to its own. What follows needs push rights, an identity or a release tag.
 
-What remains is the maintainer's: it needs push rights, an identity or a
-release tag, and both recipes download the tagged source of the version they
-name (`pkgver`, `DISTVERSION`), which the commit tagged sets to its own.
+### Tag the first release
 
-1. Tag the release on the merged main commit, `vX.Y.Z`:
-   ```
-   git tag -a vX.Y.Z -m vX.Y.Z      # git tag -s signs it with your key
-   git push origin vX.Y.Z
-   ```
-   - The Makefile's builds then stamp `vX.Y.Z` (from `git describe`), and
-     `go install github.com/lixenwraith/logwisp/cmd/lw@vX.Y.Z` works.
-   - A GitHub release for the tag is optional; the tag alone serves
-     `archive/vX.Y.Z.tar.gz`, which the PKGBUILD downloads.
-2. Arch (AUR), from `deploy/package/arch/PKGBUILD`:
-   - Once: an account on aur.archlinux.org holding the public half of an SSH
-     key (`ssh-keygen -f ~/.ssh/aur`), and in `~/.ssh/config`:
-     ```
-     Host aur.archlinux.org
-       IdentityFile ~/.ssh/aur
-       User aur
-     ```
-   - Clone the package's repository, empty until the first push creates the
-     package; the AUR takes only the `master` branch:
-     ```
-     git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/logwisp.git ~/aur/logwisp
-     cp deploy/package/arch/PKGBUILD ~/aur/logwisp/
-     ```
-   - In the copy: the `# Maintainer: Name <email>` line, `pkgver=X.Y.Z` and
-     `pkgrel=1`, then `updpkgsums` (pacman-contrib), which replaces
-     `sha256sums=('SKIP')` with the tag tarball's sum. The repository's
-     PKGBUILD keeps `SKIP`: `make arch` builds it from the working tree.
-   - `makepkg -si` builds, runs `check()` and installs; `namcap PKGBUILD` and
-     `namcap logwisp-X.Y.Z-1-x86_64.pkg.tar.zst` lint the recipe and the
-     package. A clean chroot (`extra-x86_64-build`, from devtools) shows a
-     missing dependency.
-   - `makepkg --printsrcinfo > .SRCINFO`, after every change to the
-     PKGBUILD; `git add PKGBUILD .SRCINFO`, commit, `git push`. Commit only
-     those two: the build leaves `src/`, `pkg/` and the tarballs beside them.
-   - A later release repeats the copy's steps with its version; a fix to the
-     recipe alone raises `pkgrel`. Optionally a `logwisp-git` package built
-     from the main branch.
-3. FreeBSD, `deploy/package/freebsd/` (`sysutils/logwisp`), copied into a
-   ports tree with `cp -RL` (`files/logwisp.in` links to
-   `deploy/package/logwisp.rc`):
-   - `DISTVERSION=X.Y.Z` and `MAINTAINER=` your address.
-   - `make makesum` writes `distinfo`, the checksums of the `.mod` and `.zip`
-     that the Go proxy serves for `GO_MODULE` at the tag.
-   - The `logwisp` user needs an ID registered in the ports tree. Take a
-     number below 1000 that is free in both `/usr/ports/UIDs` and
-     `/usr/ports/GIDs`, and add to the same patch:
-     ```
-     UIDs: logwisp:*:NNN:NNN::0:0:LogWisp log transport:/nonexistent:/usr/sbin/nologin
-     GIDs: logwisp:*:NNN:
-     ```
-   - `portlint -AC`, `poudriere testport` on 14.x and 15.x jails, then a
-     Bugzilla report with the port directory and the UIDs/GIDs diff.
-4. Debian:
-   - `make deb` serves direct installs. A PPA builds from a signed source
-     package without network access: a `debian/` directory (changelog,
-     control, rules) and the Go modules vendored into the source tarball.
-   - The archive wants every Go dependency packaged (dh-golang); the
-     `lixenwraith` libraries in `go.mod` are not.
-   - `lintian` on the `make deb` package reports `no-changelog` (a source
-     package's `debian/changelog` provides it), `statically-linked-binary`
-     (lw is static by design) and `maintainer-script-calls-systemctl` (dh's
-     scripts use `deb-systemd-helper` instead).
-5. With a tag, the packaging workflow's FreeBSD job can build the port itself
-   from a ports tree (`make stage check-plist` in a `cp -RL` copy of
-   `deploy/package/freebsd/`), rather than BSD make on the checkout.
+- Priority: P0
+- Status: to review
+- Affected files: none; the recipes in `deploy/package/` name the version
+
+Tag the merged main commit and publish the draft release its tag makes:
+
+```
+git tag -a vX.Y.Z -m vX.Y.Z      # git tag -s signs it with your key
+git push origin vX.Y.Z
+```
+
+- The release workflow tests, builds and drafts the release: the archives,
+  the `.deb` packages, the source archive `logwisp-X.Y.Z.tar.gz` and
+  `SHA256SUMS` ([Installation](installation.md#downloads)). Publishing the
+  draft is a person's step.
+- The repository variable `DEB_MAINTAINER` (`Name <email>`) names the
+  published `.deb` packages' maintainer; without it they carry the
+  Makefile's placeholder.
+- The Makefile's builds then stamp `vX.Y.Z` (from `git describe`), and
+  `go install github.com/lixenwraith/logwisp/cmd/lw@vX.Y.Z` works. GitHub
+  also serves `archive/vX.Y.Z.tar.gz`, which the PKGBUILD downloads.
+
+### Publish the AUR package
+
+- Priority: P0
+- Status: to review
+- Affected files: `deploy/package/arch/PKGBUILD`
+- Prerequisite: the release tag
+
+- Once: an account on aur.archlinux.org holding the public half of an SSH key
+  (`ssh-keygen -f ~/.ssh/aur`), and in `~/.ssh/config`:
+  ```
+  Host aur.archlinux.org
+    IdentityFile ~/.ssh/aur
+    User aur
+  ```
+- Clone the package's repository, empty until the first push creates the
+  package; the AUR takes only the `master` branch:
+  ```
+  git -c init.defaultBranch=master clone ssh://aur@aur.archlinux.org/logwisp.git ~/aur/logwisp
+  cp deploy/package/arch/PKGBUILD ~/aur/logwisp/
+  ```
+- In the copy: the `# Maintainer: Name <email>` line, `pkgver=X.Y.Z` and
+  `pkgrel=1`, then `updpkgsums` (pacman-contrib), which replaces
+  `sha256sums=('SKIP')` with the tag tarball's sum. The repository's PKGBUILD
+  keeps `SKIP`: `make arch` builds it from the working tree.
+- `makepkg -si` builds, runs `check()` and installs; `namcap PKGBUILD` and
+  `namcap logwisp-X.Y.Z-1-x86_64.pkg.tar.zst` lint the recipe and the package.
+  A clean chroot (`extra-x86_64-build`, from devtools) shows a missing
+  dependency.
+- `makepkg --printsrcinfo > .SRCINFO` after every change to the PKGBUILD;
+  `git add PKGBUILD .SRCINFO`, commit, `git push`. Commit only those two: the
+  build leaves `src/`, `pkg/` and the tarballs beside them.
+- A later release repeats the copy's steps with its version; a fix to the
+  recipe alone raises `pkgrel`. Optionally a `logwisp-git` package built from
+  the main branch.
+
+### Submit the FreeBSD port
+
+- Priority: P1
+- Status: to review
+- Affected files: `deploy/package/freebsd/`
+- Prerequisite: the release tag
+
+`sysutils/logwisp`, copied into a ports tree with `cp -RL` (`files/logwisp.in`
+links to `deploy/package/logwisp.rc`):
+
+- `DISTVERSION=X.Y.Z` and `MAINTAINER=` your address.
+- `make makesum` writes `distinfo`, the checksums of the `.mod` and `.zip` that
+  the Go proxy serves for `GO_MODULE` at the tag.
+- The `logwisp` user needs an ID registered in the ports tree. Take a number
+  below 1000 that is free in both `/usr/ports/UIDs` and `/usr/ports/GIDs`, and
+  add to the same patch:
+  ```
+  UIDs: logwisp:*:NNN:NNN::0:0:LogWisp log transport:/nonexistent:/usr/sbin/nologin
+  GIDs: logwisp:*:NNN:
+  ```
+- `portlint -AC`, `poudriere testport` on 14.x and 15.x jails, then a Bugzilla
+  report with the port directory and the UIDs/GIDs diff.
+
+### Build the port in the FreeBSD job
+
+- Priority: P2
+- Status: to review
+- Affected files: `.github/workflows/package.yml`
+- Prerequisite: the release tag
+
+With a tag, the packaging workflow's FreeBSD job can build the port itself
+from a ports tree (`make stage check-plist` in a `cp -RL` copy of
+`deploy/package/freebsd/`), rather than BSD make on the checkout.
+
+### Package for Debian and Ubuntu
+
+- Priority: P2
+- Status: to review
+- Affected files: a new `debian/` directory
+
+- `make deb` serves direct installs, and the release workflow publishes its
+  packages. A PPA builds from a signed source package without network
+  access: a `debian/` directory (changelog, control, rules) and the Go
+  modules vendored into the source tarball.
+- The archive wants every Go dependency packaged (dh-golang); the
+  `lixenwraith` libraries in `go.mod` are not.
+- `lintian` on the `make deb` package reports `no-changelog` (a source
+  package's `debian/changelog` provides it), `statically-linked-binary` (lw
+  is static by design) and `maintainer-script-calls-systemctl` (dh's scripts
+  use `deb-systemd-helper` instead).
+
+## Platforms
+
+### Build and test for Windows
+
+- Priority: P3
+- Status: open to contribution
+- Affected files: `internal/source/file/file_watcher.go`,
+  `internal/authz/scram.go`, `cmd/lw/auth.go`, `cmd/lw/main.go`,
+  `internal/config/file.go`, `internal/tlsx/tlsx.go`, the tests that call
+  `syscall.Mkfifo`, `Kill`, `Dup` or `GetsockoptInt`,
+  `.github/workflows/test.yml`
+
+`GOOS=windows go build ./cmd/lw` stops at four Unix-only calls: `inodeOf`'s
+`syscall.Stat_t`, `readDescriptor`'s `fcntl` for `/dev/fd/N` passwords, `lw
+auth` keeping a file's owner, and `SIGUSR1`. With those behind `unix` build
+constraints it builds. The mode checks read POSIX bits Windows does not keep,
+so as written they would refuse every log and credentials directory there.
+Closes with lw building and its Go tests passing on `windows-latest` in the
+Test workflow: those four calls and the mode checks skipped on Windows, a
+reload by the file watch alone, `/dev/fd` passwords refused there, and the
+FIFO and signal tests behind `unix`. A Windows service, installer and package
+stay out of it.

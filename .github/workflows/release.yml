@@ -1,0 +1,214 @@
+name: Release
+
+# The schedule moves the nightly prerelease; a v* tag drafts a release, a
+# pre-release where it has a suffix, that a person publishes. Both build the
+# same archives after the tests pass on Linux and on FreeBSD itself. A pull
+# request changing this file, or a run on another branch, publishes nothing.
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Each job asks for what it writes; the token can do nothing else.
+permissions: {}
+
+jobs:
+  # The other workflows cross-build FreeBSD; this runs the whole suite there,
+  # as an unprivileged user as on Linux runners, and a failure publishes nothing.
+  freebsd:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/freebsd.yml
+
+  artifacts:
+    name: Build the archives
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the version is git describe's
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and test
+        run: go vet ./... && go test ./...
+
+      # Each archive unpacks into one directory named for it, its entries root's;
+      # its NOTICES are the licenses of what that build links.
+      - name: Build the archives and packages
+        shell: bash
+        env:
+          DEB_MAINTAINER: ${{ vars.DEB_MAINTAINER }}
+        run: |
+          set -euo pipefail
+          label=nightly
+          if [ "$GITHUB_REF_TYPE" = tag ]; then label=${GITHUB_REF_NAME#v}; fi
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 freebsd/amd64 freebsd/arm64; do
+            os=${target%/*} arch=${target#*/}
+            p="logwisp-$label-$os-$arch"
+            export GOOS=$os GOARCH=$arch
+            make -s release
+            make -s notices NOTICES="stage/$p/NOTICES"
+            install -d "stage/$p/completion"
+            install -m 0755 bin/lw "stage/$p/"
+            install -m 0644 LICENSE README.md doc/lw.1 config/logwisp.toml "stage/$p/"
+            install -m 0644 deploy/package/completion/* "stage/$p/completion/"
+            tar -C stage --owner=0 --group=0 --numeric-owner -czf "dist/$p.tar.gz" "$p"
+            if [ "$os" = linux ]; then
+              rm -f bin/logwisp_*.deb
+              make -s deb ${DEB_MAINTAINER:+DEB_MAINTAINER="$DEB_MAINTAINER"}
+              mv bin/logwisp_*.deb "dist/$p.deb"
+            fi
+          done
+          # The source archive distributions build from, uploaded once, so its
+          # bytes and checksum never change the way GitHub's generated ones may.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            git archive --format=tar.gz --prefix="logwisp-$label/" \
+              -o "dist/logwisp-$label.tar.gz" "$GITHUB_REF_NAME"
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-payload
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  # One platform and no attestation, so each push is one package version and
+  # every version without the nightly tag is an old one.
+  image:
+    name: Publish the nightly image
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      # What make image stamps: git describe's version and the commit's time.
+      - name: Read the version
+        id: version
+        run: |
+          echo "version=$(git describe --tags --match 'v[0-9]*' --always)" >>"$GITHUB_OUTPUT"
+          echo "time=$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y-%m-%d_%H:%M:%S)" >>"$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            REVISION=${{ github.sha }}
+            BUILD_TIME=${{ steps.version.outputs.time }}
+          tags: |
+            ghcr.io/${{ github.repository }}:nightly
+            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+
+      # A cleanup that fails costs registry space, never the nightly.
+      - name: Remove the older images
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner=$GITHUB_REPOSITORY_OWNER
+          base=/users/$owner
+          if [ "$(gh api "/users/$owner" --jq .type)" = Organization ]; then base=/orgs/$owner; fi
+          versions="$base/packages/container/${GITHUB_REPOSITORY#*/}/versions"
+          ids=$(gh api --paginate "$versions?per_page=100" \
+            --jq '.[] | select(.metadata.container.tags | index("nightly") | not) | .id')
+          for id in $ids; do gh api -X DELETE "$versions/$id" && echo "deleted $id"; done
+
+  release:
+    name: Publish the release assets
+    needs: [freebsd, artifacts, image]
+    if: (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && !failure() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-payload
+          path: dist
+
+      - name: Sum the assets
+        run: cd dist && sha256sum logwisp-* > SHA256SUMS
+
+      # A version with a suffix (v0.46.0-rc.1) is a pre-release and says so; only
+      # a plain vX.Y.Z drafts a final release.
+      - name: Draft the tagged release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          flags=(--draft --verify-tag)
+          notes="Built from ${GITHUB_SHA}. logwisp-$version.tar.gz is the source archive; SHA256SUMS covers every asset. Each Linux and FreeBSD archive holds lw, static, with its manual, shell completion, the annotated logwisp.toml, LICENSE and NOTICES; the .deb packages install the systemd service as make deb does."
+          case $version in
+          *-*)
+            flags+=(--prerelease)
+            notes="Pre-release, not a final release. $notes"
+            ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}" \
+            --title "LogWisp $GITHUB_REF_NAME" --notes "$notes"
+
+      - name: Move the nightly tag and publish its assets
+        if: github.ref_type != 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git tag --force nightly "$GITHUB_SHA"
+          git push origin refs/tags/nightly --force
+
+          title='Nightly development build (not a release)'
+          notes="Not a release: an automated development build of ${GITHUB_SHA}, replaced every night. Flags, configuration keys and the chain protocol may change without notice. Each Linux and FreeBSD archive holds lw, static, with its manual, shell completion, the annotated logwisp.toml, LICENSE and NOTICES; the .deb packages install the systemd service as make deb does, versioned below every release. The image is ghcr.io/${GITHUB_REPOSITORY}:nightly (linux/amd64). SHA256SUMS covers every asset."
+          if gh release view nightly >/dev/null 2>&1; then
+            gh release upload nightly dist/* --clobber
+            # The release carries exactly this build, not a renamed or dropped asset.
+            gh release view nightly --json assets --jq '.assets[].name' |
+              while read -r asset; do
+                [ -e "dist/$asset" ] || gh release delete-asset nightly "$asset" --yes
+              done
+            gh release edit nightly --title "$title" --notes "$notes" --prerelease
+          else
+            gh release create nightly dist/* --target "$GITHUB_SHA" \
+              --title "$title" --notes "$notes" --prerelease
+          fi

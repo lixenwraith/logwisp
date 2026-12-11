@@ -153,10 +153,20 @@ See [Security](doc/security.md) for configuration and the exact boundary, and
   [`doc/lw.1`](doc/lw.1)
 - [Operations](doc/operations.md): running, monitoring, tuning,
   troubleshooting
-- [To Do](doc/todo.md): the maintainer's release and packaging steps
+- [To Do](doc/todo.md): planned work with its priority and status, the
+  release and packaging steps among it
 
 A fully annotated configuration covering every option ships as
-[`config/logwisp.toml`](config/logwisp.toml).
+[`config/logwisp.toml`](config/logwisp.toml). [Contributing](CONTRIBUTING.md)
+says what is welcome and how to send it.
+
+## Downloads
+
+The [nightly build](https://github.com/lixenwraith/logwisp/releases/tag/nightly)
+has a static `lw` for Linux and FreeBSD on amd64 and arm64, `.deb` packages
+and a container image, `ghcr.io/lixenwraith/logwisp:nightly`. It is a
+development build; no tagged release exists yet. See
+[Installation](doc/installation.md#downloads).
 
 ## Quick Start
 

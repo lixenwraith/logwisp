@@ -1153,7 +1153,7 @@ build_image() {
 	# shellcheck disable=SC2086 # the flags are split on spaces by design
 	set -- "$@" $BUILD_FLAGS
 	IFS=$OIFS
-	_ver=$(git -C "$REPO" describe --tags --always 2>/dev/null) || _ver=dev
+	_ver=$(git -C "$REPO" describe --tags --match 'v[0-9]*' --always 2>/dev/null) || _ver=dev
 	_rev=$(git -C "$REPO" rev-parse HEAD 2>/dev/null) || _rev=unknown
 	run "$@" --build-arg "VERSION=$_ver" --build-arg "REVISION=$_rev" -t "$IMAGE" "$REPO" ||
 		die "the image build failed (behind a proxy: --build-ca FILE, --build-flags \"--network host\")"

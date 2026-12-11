@@ -5,7 +5,7 @@
 
 PORTNAME=	logwisp
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.44.0
+DISTVERSION=	0.45.2
 CATEGORIES=	sysutils
 
 MAINTAINER=	maintainer@example.org

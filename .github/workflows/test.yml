@@ -23,6 +23,9 @@ jobs:
       # make wasm builds the engine for the page, then node runs its calls
       - run: node --test
         working-directory: cmd/lwconf
+  # FreeBSD is the production platform: the whole suite in a VM there
+  freebsd:
+    uses: ./.github/workflows/freebsd.yml
   # The end-to-end scripts on a host with an IPv6 loopback and playwright's
   # Chromium; the docker run needs root, so it skips
   e2e:

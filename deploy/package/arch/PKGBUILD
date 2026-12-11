@@ -4,7 +4,7 @@
 # Maintainer line and the tag's sum from updpkgsums: doc/todo.md has the steps.
 
 pkgname=logwisp
-pkgver=0.44.0
+pkgver=0.45.2
 pkgrel=1
 pkgdesc='Pipeline-based log transport with TLS and SCRAM authentication'
 arch=('x86_64' 'aarch64')

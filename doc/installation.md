@@ -14,6 +14,28 @@
   `logwisp:dev` image (`deploy-test.sh`'s container run), nginx with its
   `stream` module (`acl-test.sh`'s nginx check)
 
+## Downloads
+
+The [`nightly` release](https://github.com/lixenwraith/logwisp/releases/tag/nightly)
+is a development build of `main`, replaced every night once the Go tests pass
+on Linux and on FreeBSD; no tagged release exists yet.
+`.github/workflows/release.yml` builds it, and drafts a release from a
+`vX.Y.Z` tag the same way.
+
+- `logwisp-nightly-OS-ARCH.tar.gz`, for linux and freebsd on amd64 and arm64:
+  one directory holding `lw` (static), `lw.1`, `completion/`, the annotated
+  `logwisp.toml`, `LICENSE` and `NOTICES`, the licenses of what `lw` links
+  (`make notices`)
+- `logwisp-nightly-linux-ARCH.deb`: the `make deb` package
+  ([Debian and Ubuntu](#debian-and-ubuntu-deb)), versioned below every release
+- `ghcr.io/lixenwraith/logwisp:nightly` (linux/amd64), and `sha-COMMIT` of
+  that build: the [Container Image](#container-image)
+- `SHA256SUMS` over every asset: `sha256sum -c --ignore-missing SHA256SUMS`
+
+A tag's draft adds `logwisp-X.Y.Z.tar.gz`, the source archive `git archive`
+writes, uploaded once so its checksum never changes; nothing is published
+until a person publishes the draft, and a tag pushes no image.
+
 ## Building from Source
 
 ```bash
@@ -35,7 +57,10 @@ The Makefile works with GNU make and BSD make alike. Targets:
     file's sha256. Stamped with the commit's time, a commit's files are the
     same on every build. Its calls:
     [Architecture](architecture.md#configuration-engine)
-  - `make version`: the metadata a build would embed
+  - `make version`: the metadata a build would embed; the version is
+    `git describe`'s over the `v*` tags alone, the commit where none is
+  - `make notices`: `bin/NOTICES` (`NOTICES=` names another), the licenses of
+    Go and of each module the build `GOOS` and `GOARCH` name links
   - `make completion`: regenerate the bash, zsh and fish completion in
     `deploy/package/completion/` from lw's own tables (its flags, commands
     and presets); `go test ./cmd/lw` fails while they differ
@@ -419,6 +444,10 @@ In place:
   - FreeBSD: BSD make building, `lw --tui` on a pseudo-terminal, installing
     twice keeping an edited configuration, and running the rc.d service
   - `make image image-check`
+- `.github/workflows/release.yml`: every Go test on Linux and, as a user
+  without root, in a FreeBSD 15.1 VM (`freebsd.yml`, which the Test workflow
+  runs on every push and pull request too), then the
+  [downloads](#downloads), the nightly prerelease or a tag's draft
 
 Still missing: the release tag, which both recipes download; publishing the
 AUR package and submitting the port; a Debian source package for a PPA or the
