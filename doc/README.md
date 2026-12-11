@@ -25,7 +25,8 @@ system requirements.
   [`lw.1`](lw.1)
 - [Operations](operations.md): running, monitoring, tuning,
   troubleshooting
-- [To Do](todo.md): the maintainer's release and packaging steps
+- [To Do](todo.md): planned work with its priority and status, the release
+  and packaging steps among it
 
 A fully annotated configuration covering every option ships as
 [`config/logwisp.toml`](../config/logwisp.toml).

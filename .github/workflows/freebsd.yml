@@ -1,0 +1,26 @@
+name: FreeBSD
+# Test runs it on every push and pull request, Release before it publishes
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test on FreeBSD
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      # A user without root, as the rc.d service runs lw
+      - uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
+        with:
+          release: "15.1"
+          copyback: false
+          prepare: pkg install -y go127
+          run: |
+            set -e
+            pw useradd build -m -s /bin/sh
+            chown -R build .
+            su -l build -c "cd '$PWD' && go127 vet ./... && go127 test -count=1 ./..."

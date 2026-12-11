@@ -11,9 +11,10 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
 - A version named in `go.mod` before its tag exists is asked of
   proxy.golang.org by every CI run, and the proxy remembers "not found" for up
   to 30 minutes after the tag is pushed. Go then fetches the module with git,
-  which the Package workflow's `freebsd` VM and the image's builder lack:
-  those two jobs fail at the download while the others pass, and pass on a
-  rerun once `https://proxy.golang.org/<module>/@v/<version>.info` answers.
+  which the FreeBSD VMs (the Package workflow's `freebsd` job, and
+  `freebsd.yml`, which Test and Release run) and the image's builder lack:
+  those jobs fail at the download while the others pass, and pass on a rerun
+  once `https://proxy.golang.org/<module>/@v/<version>.info` answers.
 - The rc.d script runs nowhere but the Package workflow's `freebsd` job, in a
   FreeBSD VM: a change to `deploy/package/logwisp.rc` is verified by what
   that job asserts. Its shell runs with `nounset`, under which `/etc/rc.subr`
@@ -40,3 +41,7 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
 - An `e2e` job that fails in its playwright step, before any script runs, is
   the runner, not the change: its apt lines show whether it reached the Ubuntu
   archive, and an image build that failed once installs on the next run.
+- The Release workflow moves a `nightly` tag every night, so a version read
+  from `git describe` passes `--match 'v[0-9]*'`, as the Makefile and
+  `lw-deploy.sh` do; without it a build of main reads `nightly-N-gHASH`. A
+  pull request that changes `release.yml` runs its jobs and publishes nothing.

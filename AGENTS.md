@@ -7,6 +7,11 @@ agents learned that neither these rules nor the docs state. When a task teaches 
 something the next agent would otherwise rediscover, add it there in the same PR,
 creating the file with the first note.
 
+`CONTRIBUTING.md` says what is welcome from outside. The work open to anyone is
+the `doc/todo.md` items whose status is `open to contribution`, the file's
+header defining each status; another item, or a change no item names, is asked
+about in an issue first.
+
 ## Comments
 
 - A comment block is **at most 5 lines**. If the explanation needs more, the code

@@ -7,7 +7,8 @@ BIN_DIR := bin
 PKG_DIR := deploy/package
 WEB_DIR := internal/sink/http/web
 
-VERSION_DEFAULT != git describe --tags --always --dirty 2>/dev/null || echo dev
+# Release tags alone: the nightly tag moves every night.
+VERSION_DEFAULT != git describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo dev
 VERSION ?= $(VERSION_DEFAULT)
 GIT_COMMIT_DEFAULT != git rev-parse --short HEAD 2>/dev/null || echo unknown
 GIT_COMMIT ?= $(GIT_COMMIT_DEFAULT)
@@ -78,7 +79,7 @@ DEB_MAINTAINER ?= Maintainer <maintainer@example.org>
 # Goals run in the order given, so make release install installs what it built.
 .NOTPARALLEL:
 
-.PHONY: help check-go build release dev wasm test verify e2e image image-check install uninstall deb arch completion clean version
+.PHONY: help check-go build release dev wasm notices test verify e2e image image-check install uninstall deb arch completion clean version
 
 help:
 	@echo "Usage: make <target> [VARIABLE=value ...]"
@@ -89,6 +90,7 @@ help:
 	@echo "  dev          Build it with the race detector"
 	@echo "  wasm         Write $(WASM_DIR)/, the engine a website drops in: lwconf.wasm, its"
 	@echo "               loader wasm_exec.js, lwconf.js, schema.json, and lwconf.json, their manifest"
+	@echo "  notices      Write $(NOTICES): the licenses of Go and of each module lw links"
 	@echo "  version      Print the version metadata a build embeds"
 	@echo "  completion   Regenerate $(PKG_DIR)/completion from lw's command tables"
 	@echo "  clean        Remove $(BIN_DIR)/"
@@ -149,6 +151,24 @@ wasm: check-go
 	{ printf '{\n  "version": "%s",\n  "commit": "%s",\n  "go": "%s",\n  "sha256": {' '$(VERSION)' '$(GIT_COMMIT)' "$$go"; \
 		echo "$$sums" | awk '{ sub(/^\*/, "", $$2); printf "%s\n    \"%s\": \"%s\"", (NR > 1 ? "," : ""), $$2, $$1 }'; \
 		printf '\n  }\n}\n'; } > lwconf.json
+
+# notices writes the licenses a binary copy carries: Go's, then each module the
+# build that GOOS and GOARCH name links, from the module cache, so a new
+# dependency brings its own and one with no license file at its root stops it.
+NOTICES ?= $(BIN_DIR)/NOTICES
+notices: check-go
+	@set -eu; self=$$(sed -n 's/^module //p' go.mod); rule=$$(printf '%72s' '' | tr ' ' '='); \
+	mods=$$(CGO_ENABLED=0 $(GO) list -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' $(SRC)); \
+	mkdir -p "$$(dirname '$(NOTICES)')"; \
+	{ printf 'Go|%s|%s\n' "$$($(GO) env GOVERSION | sed 's/^go//')" "$$($(GO) env GOROOT)"; \
+	  printf '%s\n' "$$mods" | grep -v "^$$self|" | grep . | LC_ALL=C sort -u; } | \
+	while IFS='|' read -r mod ver dir; do \
+		files=$$(ls "$$dir" | grep -iE '^(licen[cs]e|copying|notice)' || true); \
+		[ -n "$$files" ] || { echo "notices: $$mod $$ver has no license file at its root, $$dir" >&2; exit 1; }; \
+		printf '%s\n%s %s\n%s\n\n' "$$rule" "$$mod" "$$ver" "$$rule"; \
+		for f in $$files; do cat "$$dir/$$f" || exit 1; echo; done; \
+	done >'$(NOTICES)' || { rm -f '$(NOTICES)'; exit 1; }; \
+	echo "wrote $(NOTICES)"
 
 test: check-go
 	$(GO) test ./...
