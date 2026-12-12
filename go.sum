@@ -1,11 +1,11 @@
-github.com/lixenwraith/auth v0.7.0 h1:2IGLFzU7Z2HOnTJ5obRaKq1cPfxDcAtpRFb0pnIX0Cg=
-github.com/lixenwraith/auth v0.7.0/go.mod h1:LwbKZR4Ua2YhXVdmrsthjEfj4ZRBOTHc2vlXzZxOtck=
+github.com/lixenwraith/auth v0.7.1 h1:Z6+zG7qnRnZ2QeC+3P9isfxHCa+aYS93zfG+RQJGoB0=
+github.com/lixenwraith/auth v0.7.1/go.mod h1:LwbKZR4Ua2YhXVdmrsthjEfj4ZRBOTHc2vlXzZxOtck=
 github.com/lixenwraith/color v0.1.8 h1:zlkL0xoyS/UNH/4AQNoOgFrC0Uzapver0onF+k6xC98=
 github.com/lixenwraith/color v0.1.8/go.mod h1:L/I3Vxp6pqslAIzWyZGgKCm2lyStHCA4vKaUoMUm7bU=
-github.com/lixenwraith/config v0.3.1 h1:gi1AhNqWecRstSmeEN1QrNvBxbq33fJSLiJQaffXzZs=
-github.com/lixenwraith/config v0.3.1/go.mod h1:7FDGTqsS2ztFEHVkIuNncVeFPE1bLkkoLD+SA4l6KbM=
-github.com/lixenwraith/log v0.4.1 h1:JYbsUFGXVgGtki7h/APVK8uZI8KzYQ7vy6daIMJ8VHY=
-github.com/lixenwraith/log v0.4.1/go.mod h1:EE8i5nSAW2yZBTytKuhdgehmgzrby6kW1k5DyH1SvBg=
+github.com/lixenwraith/config v0.3.2 h1:HsJtyD7UzJbkpPaVxcgT60tylsge7h4mDJIzo9vVNfE=
+github.com/lixenwraith/config v0.3.2/go.mod h1:7FDGTqsS2ztFEHVkIuNncVeFPE1bLkkoLD+SA4l6KbM=
+github.com/lixenwraith/log v0.4.2 h1:CjjXwoqRMK85REH8+8ggRYek5PztUTVtMX6JVOBSHUs=
+github.com/lixenwraith/log v0.4.2/go.mod h1:EE8i5nSAW2yZBTytKuhdgehmgzrby6kW1k5DyH1SvBg=
 github.com/lixenwraith/terminal v0.8.2 h1:+e0AjgP9RxEJ11oz/xzpXF/OikBL8x+8M1ag/O0fapI=
 github.com/lixenwraith/terminal v0.8.2/go.mod h1:PARnSuk5A5PoR3XPXzmlLDqVRvJzgdFpxS/ZtN6pNhE=
 github.com/lixenwraith/toml v0.10.0 h1:VLFIQ/SVC34am3ayZOBOOLOtn3XHY+o2FP/QEEyJBwU=
