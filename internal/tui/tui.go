@@ -554,7 +554,7 @@ func (a *app) drawBar(r ui.Region) {
 	th, f := a.th, a.font
 	full, hint := r, ""
 	if a.bar {
-		r.TextStyled(0, 0, string(f.Focus), th.Accent)
+		r.CellStyled(0, 0, f.Focus, th.Accent)
 		if r.W >= 60 {
 			hint = "a add  " + f.enter + " rename  d delete"
 			r = r.Sub(0, 0, r.W-ui.RuneLen(hint)-2, 1)

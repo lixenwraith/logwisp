@@ -146,7 +146,7 @@ func (a *app) drawInspector(r ui.Region) {
 	if r.W >= 80 {
 		second = split(lines, rows)
 	}
-	a.insp.scroll = ui.AdjustScroll(a.insp.cursor, ui.ClampScroll(a.insp.scroll, rows, len(lines)), rows, len(lines))
+	a.insp.scroll = ui.AdjustScroll(a.insp.cursor, a.insp.scroll, rows, len(lines))
 	if second > 0 {
 		cols, perCol, a.insp.scroll = 2, max(second, len(lines)-second), 0
 	}
@@ -244,7 +244,7 @@ func (a *app) drawLine(r ui.Region, l line, labelW int, focused bool) {
 		}
 		if focused {
 			style = th.Text
-			r.TextStyled(0, 0, string(th.Glyphs.Focus), th.Accent)
+			r.CellStyled(0, 0, th.Glyphs.Focus, th.Accent)
 		}
 		r.TextStyled(2, 0, text, style)
 		return
@@ -255,15 +255,15 @@ func (a *app) drawLine(r ui.Region, l line, labelW int, focused bool) {
 	case typing:
 		v.TextInput(a.insp.field, placeholder(k), true, th)
 	case l.item >= 0:
-		v.TextStyled(0, 0, ui.Truncate(a.items(l.node, k.Name)[l.item], v.W), th.Text)
+		v.TextFit(0, 0, v.W, a.items(l.node, k.Name)[l.item], ui.AlignLeft, th.Text)
 	case len(k.Enum) > 0:
 		v.Radio(0, 0, k.Enum, choice(k, cur), th)
 	case k.Kind == "bool":
 		v.Toggle(0, 0, cur == true || cur == nil && k.Default == "true", th)
 	case cur == nil:
-		v.TextStyled(0, 0, ui.Truncate(placeholder(k), v.W), th.Muted)
+		v.TextFit(0, 0, v.W, placeholder(k), ui.AlignLeft, th.Muted)
 	default:
-		v.TextStyled(0, 0, ui.Truncate(show(cur), v.W), th.Text)
+		v.TextFit(0, 0, v.W, show(cur), ui.AlignLeft, th.Text)
 	}
 }
 

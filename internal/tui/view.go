@@ -832,7 +832,7 @@ func (a *app) drawView(r ui.Region) {
 	}
 	r.Rule(0, a.font.flat(text, room), hint, th)
 	if a.viewing {
-		r.TextStyled(0, 0, string(th.Glyphs.Focus), th.Accent)
+		r.CellStyled(0, 0, th.Glyphs.Focus, th.Accent)
 	}
 	list := r.Sub(0, 1, r.W, r.H-1)
 	if !v.detail {
@@ -858,7 +858,7 @@ func (a *app) drawRows(r ui.Region) {
 		return
 	}
 	v.settle()
-	v.scroll = ui.AdjustScroll(v.cursor, ui.ClampScroll(v.scroll, r.H, len(v.shown)), r.H, len(v.shown))
+	v.scroll = ui.AdjustScroll(v.cursor, v.scroll, r.H, len(v.shown))
 	tw, lw, gw := v.widths(r.W)
 	for y := 0; y < r.H && v.scroll+y < len(v.shown); y++ {
 		i := v.scroll + y
@@ -905,10 +905,10 @@ func (a *app) drawRow(r ui.Region, w *row, tw, lw, gw int, cursor bool) {
 	}
 	if cursor {
 		r.FillStyle(th.Text.On(th.Selected))
-		r.TextStyled(0, 0, string(th.Glyphs.Pointer), th.Accent.On(th.Selected))
+		r.CellStyled(0, 0, th.Glyphs.Pointer, th.Accent.On(th.Selected))
 	}
 	if a.view.pins[w.seq] && w.mark == "" {
-		r.TextStyled(0, 0, string(f.pin), on(th.Accent))
+		r.CellStyled(0, 0, f.pin, on(th.Accent))
 	}
 	if w.mark != "" {
 		dash := "─"

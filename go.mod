@@ -7,7 +7,7 @@ require (
 	github.com/lixenwraith/color v0.1.9
 	github.com/lixenwraith/config v0.3.3
 	github.com/lixenwraith/log v0.4.2
-	github.com/lixenwraith/terminal v0.11.1
+	github.com/lixenwraith/terminal v0.12.0
 	github.com/lixenwraith/toml v0.10.1
 	golang.org/x/term v0.49.0
 )

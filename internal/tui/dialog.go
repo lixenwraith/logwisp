@@ -250,7 +250,11 @@ type form struct {
 func (f *form) fill(values map[string]string) {
 	f.focus, f.fields = ui.Focus{Len: len(f.params)}, nil
 	for _, p := range f.params {
-		f.fields = append(f.fields, ui.NewTextFieldState(values[p.Name]))
+		field := ui.NewTextFieldState(values[p.Name])
+		if f.mask {
+			field.Mask = '*'
+		}
+		f.fields = append(f.fields, field)
 	}
 }
 
@@ -281,15 +285,7 @@ func (f *form) draw(a *app, r ui.Region) {
 	view.Window(len(f.fields)*tall, &f.scroll, th.Text, func(all ui.Region) {
 		for i, p := range f.params {
 			v, _ := all.Field(i*tall, labelW, ui.Field{Label: p.Name, Required: p.Required}, i == f.focus.Index, th)
-			field := f.fields[i]
-			if !f.mask {
-				v.TextInput(field, p.Default, i == f.focus.Index, th)
-				continue
-			}
-			shown := *field
-			shown.Text = []rune(strings.Repeat("*", len(field.Text)))
-			v.TextInput(&shown, p.Default, i == f.focus.Index, th)
-			field.Scroll = shown.Scroll
+			v.TextInput(f.fields[i], p.Default, i == f.focus.Index, th)
 		}
 	})
 	note, style := f.params[f.focus.Index].Usage(), th.Muted
@@ -462,7 +458,7 @@ func (a *app) window(r ui.Region, v *ui.ViewportScroll, n int) int {
 	v.SetDimensions(n, rows)
 	if rows < r.H {
 		where := fmt.Sprintf("j k: %d-%d of %d", v.Offset+1, v.Offset+rows, n)
-		r.TextStyled(0, rows, ui.Truncate(where, r.W), a.th.Muted)
+		r.TextFit(0, rows, r.W, where, ui.AlignLeft, a.th.Muted)
 	}
 	return rows
 }
@@ -537,7 +533,11 @@ func (c *confirm) draw(a *app, r ui.Region) {
 	for i, l := range lines {
 		in.TextStyled(0, i, l, a.th.Text)
 	}
-	in.Radio(0, in.H-1, []string{"yes", "no"}, map[bool]int{true: 0, false: 1}[c.state.FocusYes], a.th)
+	answer := 1
+	if c.state.FocusYes {
+		answer = 0
+	}
+	in.Radio(0, in.H-1, []string{"yes", "no"}, answer, a.th)
 }
 
 func (c *confirm) handle(a *app, ev terminal.Event) {

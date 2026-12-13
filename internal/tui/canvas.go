@@ -166,7 +166,10 @@ func (a *app) drawParts(r ui.Region, l layout) {
 	tints := [3]ui.Style{a.look.Source, a.look.Flow, a.look.Sink}
 	for col, c := range columns {
 		t := l.title[col]
-		r.TextStyled(t.x, t.y, string(f.dot)+" "+c.title, tints[col].On(th.Text))
+		st := tints[col].On(th.Text)
+		r.CellStyled(t.x, t.y, f.dot, st)
+		r.CellStyled(t.x+1, t.y, ' ', st)
+		r.TextStyled(t.x+2, t.y, c.title, st)
 	}
 	a.drawBox(r, l)
 	g := ui.NewWires(r.W, l.h)
@@ -190,17 +193,17 @@ func (a *app) drawParts(r ui.Region, l layout) {
 	}
 	if !l.wide {
 		for _, col := range []int{sourcesCol, flowCol} {
-			r.TextStyled(2, l.title[col+1].y-1, string(f.down), th.Border)
+			r.CellStyled(2, l.title[col+1].y-1, f.down, th.Border)
 		}
 		return
 	}
 	r.DrawWires(g, f.Line, th.Border)
 	if len(a.nodes(sourcesCol)) > 0 {
-		r.TextStyled(l.box.x-1, l.entry, string(f.arrow), th.Border)
+		r.CellStyled(l.box.x-1, l.entry, f.arrow, th.Border)
 	}
 	if len(a.nodes(sinksCol)) > 0 {
 		for _, s := range l.nodes[sinksCol] {
-			r.TextStyled(s.x-1, s.y, string(f.arrow), th.Border)
+			r.CellStyled(s.x-1, s.y, f.arrow, th.Border)
 		}
 	}
 }
@@ -258,9 +261,9 @@ func (a *app) drawNode(r ui.Region, s spot, head int, n compose.Node, tint ui.St
 		}
 		row := r.Sub(s.x, s.y+dy, w, 1)
 		row.FillStyle(bg)
-		row.TextStyled(0, 0, string(bar), tint.On(th.Text))
+		row.CellStyled(0, 0, bar, tint.On(th.Text))
 		if dy > 0 {
-			row.TextStyled(2, 0, ui.Truncate(s.text[dy-1], row.W-3), th.Muted.On(bg))
+			row.TextFit(2, 0, row.W-3, s.text[dy-1], ui.AlignLeft, th.Muted.On(bg))
 			continue
 		}
 		typ := ui.Truncate(p.Type, room)
@@ -268,7 +271,7 @@ func (a *app) drawNode(r ui.Region, s spot, head int, n compose.Node, tint ui.St
 		row.TextStyled(4+ui.RuneLen(typ), 0, verb, th.Muted.On(bg))
 		if drops := a.sinkDrops(n); drops != "" {
 			x := 4 + ui.RuneLen(typ) + ui.RuneLen(verb) + min(2, ui.RuneLen(verb))
-			row.TextStyled(x, 0, ui.Truncate(drops, max(0, row.W-x-1)), th.Error.On(bg))
+			row.TextFit(x, 0, row.W-x-1, drops, ui.AlignLeft, th.Error.On(bg))
 		}
 	}
 }
@@ -327,10 +330,10 @@ func (a *app) drawBox(r ui.Region, l layout) {
 		if a.faulty(n) {
 			tint = th.Error
 		}
-		row.TextStyled(0, 0, string(mark), tint.On(under))
+		row.CellStyled(0, 0, mark, tint.On(under))
 		row.TextStyled(2, 0, n.Role, text.On(bg))
 		x := 3 + ui.RuneLen(n.Role)
-		row.TextStyled(x, 0, ui.Truncate(s.text[0], row.W-x), th.Muted.On(bg))
+		row.TextFit(x, 0, row.W-x, s.text[0], ui.AlignLeft, th.Muted.On(bg))
 	}
 }
 
