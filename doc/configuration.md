@@ -32,10 +32,11 @@ The path is resolved before any other configuration is read:
 
 A file named by `-c` or a variable must exist (exit code 2); a missing
 discovered one is not an error, and lw runs on built-in defaults. A
-discovered one must belong to the user lw runs as: another user may have
-put it in a shared directory, or root may run lw in another account's, so
-it is refused there and `-c` names it. A relative path that climbs with `..`
-is refused; give it absolute. A file may hold at most 10 MiB.
+discovered one must belong to the user lw runs as or to root, and only its
+owner may write it: another user may have put it in a shared directory, or
+root may run lw in another account's, so it is refused there and `-c` names
+it. A relative path that climbs with `..` is refused; give it absolute. A
+file may hold at most 10 MiB.
 
 ## Global Settings
 
@@ -90,9 +91,11 @@ retention_hours   = 168.0
 
 `logging.file` takes the file sink's rules: `max_total_size_mb` is at least
 `max_size_mb`, no size or `retention_hours` is negative, and `lw --check`
-reports a name or a size its writer refuses.
-What that writer fails at while lw runs, a rotation or a full disk, goes to
-standard error, the first in a minute.
+reports a name, a blank directory or a retention its writer refuses. A size of `0` sets no limit,
+`max_size_mb`'s only beside a total of `0`: a file past the total alone would
+be deleted whole.
+What lw's log fails at while lw runs, a rotation, a full disk or a console it
+cannot write, goes to standard error, the first in a minute.
 
 `sanitization = "json"`, the default, escapes in every format the control
 characters a peer puts in an address, a name or an error. `txt` and `json`
@@ -246,11 +249,10 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
 - `auth` enums (`identity`, `node_binding`) are checked whatever `type` is; a
   block naming peers or credentials with `type` `none` or unset is refused
   ([Security](security.md#validation-1)).
-- The file itself, after the rest at start and by `lw --check` but before it
-  at a reload: every key the schema does not declare outside a plugin's
-  `config` is refused, a line each (`config file "…": unknown key
-  "pipelines[0].plugin_sinks[0].confg"`), since a misspelled table path would
-  drop the whole table it heads.
+- The file itself, before the rest, at start and at every reload: every key
+  the schema does not declare outside a plugin's `config` is refused, a line
+  each (`config file "…": unknown key "pipelines[0].plugin_sinks[0].confg"`),
+  since a misspelled table path would drop the whole table it heads.
 - Files a plugin names (certificates, keys, CA files, credentials, password
   files) are read when it is built: at start, at reload and by `lw --check`.
   Those failures name the pipeline and plugin.
@@ -282,10 +284,13 @@ starts the configuration that ran, logging `previous configuration restored`,
 and runs nothing only when that fails too, until the watch or a signal
 rebuilds a corrected file.
 
-Watch errors (deletion, permission changes, timeout) are logged without
-rebuilding. Queued changes are combined, and while a service runs, unchanged
-pipelines and status settings do not trigger another rebuild. Removed file
-keys fall back to the remaining sources on the next successful load.
+Watch errors (deletion, timeout) are logged without rebuilding; a change of
+the file's group or other permission bits is logged once, and an edit that
+came with it applies like any other. A file found without `-c` that group or
+others may write is refused, as at start, until its mode is put back. Queued
+changes are combined, and while a service runs, unchanged pipelines and status
+settings do not trigger another rebuild. Removed file keys fall back to the
+remaining sources on the next successful load.
 
 - Reloaded: pipelines, sources, sinks, flow stages, `status_reporter`, `color`
 - Not reloaded: `logging.*` (applied once at startup), `quiet`, `auto_reload`

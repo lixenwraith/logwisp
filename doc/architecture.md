@@ -253,7 +253,8 @@ A signal rebuilds the entire service; a file watch swaps flows in place when
 they are all that changed, and rebuilds otherwise:
 
 1. Signals (`SIGHUP`, `SIGUSR1`) reread the file; a watch takes the published
-   snapshot. Every candidate is validated again.
+   snapshot. Either way the file is validated before the loader takes it, and
+   a refused file leaves the configuration loaded before it.
 2. A watch whose candidate differs from what runs in flows alone (the same
    pipelines by name, each with the same sources and sinks and their options,
    and the same status reporter) goes to `Service.Patch`. It builds every

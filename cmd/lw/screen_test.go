@@ -273,7 +273,7 @@ func TestLwsLogShowsOnTheScreen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer null.Close()
+	t.Cleanup(func() { null.Close() }) // after the logger writing to it is shut down
 	stderr := os.Stderr
 	os.Stderr = null
 	elsewhere := screenLog(t)

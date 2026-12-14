@@ -8,7 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	lconfig "github.com/lixenwraith/config"
 	"github.com/lixenwraith/logwisp/internal/testutil"
 )
 
@@ -181,7 +183,7 @@ func TestSpecPipelinesReplaceFilePipelines(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if unknown := m.config.UnknownCLIKeys(); len(unknown) != 0 {
+	if unknown := m.config.UnknownKeys(lconfig.SourceCLI); len(unknown) != 0 {
 		t.Fatalf("spec flags reached the schema parser: %v", unknown)
 	}
 	cfg, err := m.Snapshot()
@@ -207,8 +209,8 @@ func TestSpecPipelinesDefaultToStdio(t *testing.T) {
 }
 
 // Without a file a reload still rebuilds; once the discovered default
-// appears it is read, and its pipelines still yield to the specs. Its later
-// removal fails the reload instead of keeping the removed file's values.
+// appears the watcher reads it, and its pipelines still yield to the specs.
+// Its removal then fails the reload instead of keeping the file's values.
 func TestReloadKeepsSpecPipelines(t *testing.T) {
 	isolateConfig(t)
 	m, err := Load(Args{Specs: specs("source", "random:special=true", "sink", "null")})
@@ -221,11 +223,21 @@ func TestReloadKeepsSpecPipelines(t *testing.T) {
 		t.Fatalf("reload without a file: %+v %v", first, err)
 	}
 	first.Pipelines[0].PluginSources[0].Config["special"] = "mutated"
+	opts := lconfig.DefaultWatchOptions()
+	opts.PollInterval, opts.Debounce = 100*time.Millisecond, 0
+	changes := m.config.WatchWithOptions(opts)
 	testutil.WriteFile(t, "logwisp.toml", "status_reporter = true\n[[pipelines]]\nname = \"file\"\n")
-	next, err := m.Reload()
+	for event := ""; event != "status_reporter"; {
+		select {
+		case event = <-changes:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the watcher did not apply the file")
+		}
+	}
+	next, err := m.Snapshot()
 	if err != nil || !next.StatusReporter || len(next.Pipelines) != 1 || next.Pipelines[0].Name != "cli" ||
 		next.Pipelines[0].PluginSources[0].Config["special"] != true {
-		t.Fatalf("reload: %+v %v", next, err)
+		t.Fatalf("watched: %+v %v", next, err)
 	}
 	if err := os.Remove("logwisp.toml"); err != nil {
 		t.Fatal(err)

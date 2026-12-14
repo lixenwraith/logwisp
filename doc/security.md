@@ -43,9 +43,13 @@ configure it, and — equally important — what it does not yet do.
   - the file must be a regular file and is opened without blocking, so a
     FIFO in its place fails a reload rather than hanging it;
   - a file found without `-c` or a `LOGWISP_CONFIG_*` variable must belong to
-    the user lw runs as, so no other user's file in a shared directory runs;
-  - a permission change on the file is reported once and does not stop
-    auto-reload;
+    the user lw runs as or to root, and only its owner may write it, so no
+    other user's file in a shared directory runs;
+  - the file is read once, at start and at each reload: its unknown keys are
+    refused in the text that was loaded;
+  - a change of the file's group or other permission bits is reported once,
+    and an edit that came with it still applies, unless it lets them write a
+    file found without `-c`: that reload is refused until the mode is back;
   - parse and conversion errors name the key, never the value, so a secret
     placed in the wrong key does not reach the log.
 
@@ -62,9 +66,6 @@ configure it, and — equally important — what it does not yet do.
   and `auth_rejected` only.
 - More than one identity mode per listener: `auth.identity` takes one of
   `cn`, `san_dns`, `san_uri`, `san_email`.
-- One read of the configuration file: lw's unknown-key check reads it again,
-  as a regular file of at most 10 MiB opened without blocking, so a file
-  replaced between the two reads is checked as replaced.
 
 Two credentials are supported. Certificates (`mtls`) are the one the transport
 already carries: the `tls` block establishes that a peer chains to your CA, and

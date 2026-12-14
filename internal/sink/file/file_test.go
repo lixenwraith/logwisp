@@ -112,6 +112,18 @@ func TestUnsafeLogFileIsRefused(t *testing.T) {
 	}
 }
 
+// Every setting the writer refuses reads on the sink's one line, which the
+// pipeline and lw's log then carry whole
+func TestSettingsTheWriterRefusesReadOnOneLine(t *testing.T) {
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	_, err := NewFileSinkPlugin("out", map[string]any{"directory": t.TempDir(), "name": "a/b", "retention_hours": 1e300},
+		log.NewLogger(), session.NewProxy(manager, "out"))
+	if err == nil || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), "name must") || !strings.Contains(err.Error(), "; log: retention_period_hrs") {
+		t.Fatalf("a name and a retention the writer refuses: %v", err)
+	}
+}
+
 // A rotation that fails ends nothing: its entry is counted as dropped and lw's
 // log says why, and the sink writes on once the file can be made
 func TestAFailedRotationIsLoggedAndTheSinkWritesOn(t *testing.T) {

@@ -55,7 +55,7 @@ func defineAddUser(fs *flag.FlagSet) func(stdout, stderr io.Writer) error {
 		creds, prev, err := authz.ReadCredentials(*path)
 		// An empty file is one created beforehand to choose its owner
 		if fi, serr := os.Stat(*path); errors.Is(err, os.ErrNotExist) || serr == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
-			creds, err = &authz.Credentials{DecoyKey: make([]byte, 32)}, nil
+			creds, err = &authz.Credentials{DecoyKey: make([]byte, auth.MinDecoyKeyLen)}, nil
 			rand.Read(creds.DecoyKey)
 		}
 		if err != nil {
@@ -67,8 +67,8 @@ func defineAddUser(fs *flag.FlagSet) func(stdout, stderr io.Writer) error {
 		if *passwordFile != "" && !*generate {
 			password, err = authz.ReadPassword(*passwordFile, *user, false)
 			switch {
-			case err == nil && len(password) < 8:
-				return fmt.Errorf("the password in %s is shorter than 8 bytes", *passwordFile)
+			case err == nil && len(password) < auth.MinPasswordLen:
+				return fmt.Errorf("the password in %s is shorter than %d bytes", *passwordFile, auth.MinPasswordLen)
 			case err != nil && !errors.Is(err, os.ErrNotExist):
 				return err
 			}

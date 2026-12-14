@@ -44,7 +44,7 @@
 # [logging.file]                        # Used when output is "file" or "all"
 # directory = "./log"                   # the limits below delete only lw's files in it
 # name = "logwisp"
-# max_size_mb = 100
+# max_size_mb = 100                     # 0 = no limit, only beside max_total_size_mb = 0
 # max_total_size_mb = 1000              # past it lw's oldest files there are deleted
 # retention_hours = 168.0               # lw's files there older than this are deleted; 0 keeps them
 

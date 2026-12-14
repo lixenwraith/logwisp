@@ -246,6 +246,103 @@ func TestOwnLogEscapesControlCharactersUnlessRaw(t *testing.T) {
 	}
 }
 
+// What lw's own log fails at is reported by lw in every output mode, the
+// first a minute: left to the writer, every failing record would print
+func TestOwnLogFailureIsReportedOnceInEveryOutputMode(t *testing.T) {
+	testLogger(t)
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.toml")
+	testutil.WriteFile(t, empty, "")
+	closed, err := os.Create(filepath.Join(dir, "closed"))
+	if err != nil || closed.Close() != nil {
+		t.Fatal(err)
+	}
+	stderr := os.Stderr
+	t.Cleanup(func() { os.Stderr = stderr; logFailureAt.Store(0) })
+	for _, output := range []string{"stdout", "stderr", "split", "file", "all"} {
+		logs := filepath.Join(dir, output)
+		cfg := loadTestConfig(t, empty, "--logging.output="+output, "--logging.file.directory="+logs)
+		cfg.Quiet = false
+		said, err := os.Create(logs + ".stderr")
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = said
+		logFailureAt.Store(0)
+		if err := initializeLogger(cfg); err != nil {
+			t.Fatal(err)
+		}
+		logger.SetConsoleWriter(closed)
+		if err := logger.Start(); err != nil {
+			t.Fatal(err)
+		}
+		logger.Warn("msg", "opens the file")
+		logger.Flush(time.Second)
+		if output == "file" { // no console to fail: the path of its file goes
+			if err := os.Rename(logs, logs+".away"); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(20 * time.Millisecond) // past the writer's next look at the path
+		}
+		for range 3 {
+			logger.Warn("msg", "fails")
+		}
+		logger.Flush(time.Second)
+		logger.Shutdown()
+		os.Stderr = stderr
+		said.Close()
+		if got, _ := os.ReadFile(said.Name()); strings.Count(string(got), "\n") != 1 || !strings.HasPrefix(string(got), "lw: its own log: ") {
+			t.Errorf("%s: standard error got %q", output, got)
+		}
+	}
+}
+
+// A file size of 0, no limit, loads beside a total of 0 alone; beside another
+// it is refused in lw's words, under lw's key: the writer deletes a file past
+// the total whole. What the load passes, lw --check passes too.
+func TestAFileSizeWithoutLimitNeedsNoTotal(t *testing.T) {
+	testLogger(t)
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.toml")
+	testutil.WriteFile(t, empty, "")
+	sizes := func(size, total string) []string {
+		return []string{"--source", "null", "--sink", "null", "--logging.output=file", "--logging.file.directory=" + dir,
+			"--logging.file.max_size_mb=" + size, "--logging.file.max_total_size_mb=" + total}
+	}
+	for _, pair := range [][2]string{{"0", "0"}, {"100", "0"}, {"100", "100"}} {
+		cfg := loadTestConfig(t, empty, sizes(pair[0], pair[1])...)
+		cfg.Quiet = false
+		if code := checkConfig(cfg); code != 0 {
+			t.Errorf("size %s, total %s: check exits %d", pair[0], pair[1], code)
+		}
+	}
+	for pair, want := range map[[2]string]string{
+		{"0", "1000"}: "logging.file.max_size_mb: must be from 1 to max_total_size_mb, 1000, got 0; 0, no limit, goes with a total of 0 only",
+		{"100", "50"}: "logging.file.max_total_size_mb: must be at least max_size_mb, 100, got 50",
+	} {
+		inv, err := parseCommandLine(append([]string{"-c", empty}, sizes(pair[0], pair[1])...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(inv.load); err == nil || err.Error() != "invalid configuration:\n"+want {
+			t.Errorf("size %s, total %s: %v, want %s", pair[0], pair[1], err, want)
+		}
+	}
+}
+
+// Every setting lw's log writer refuses reads on one line, under the words
+// lw --check and a failed start put before it
+func TestSettingsTheLogWriterRefusesReadOnOneLine(t *testing.T) {
+	empty := filepath.Join(t.TempDir(), "empty.toml")
+	testutil.WriteFile(t, empty, "")
+	cfg := loadTestConfig(t, empty, "--logging.output=file", "--logging.file.name=a/b", "--logging.file.retention_hours=1e300")
+	cfg.Quiet = false
+	_, err := logConfig(cfg)
+	if err == nil || strings.Contains(err.Error(), "\n") || !strings.Contains(err.Error(), "name must") || !strings.Contains(err.Error(), "; log: retention_period_hrs") {
+		t.Fatalf("a name and a retention the writer refuses: %v", err)
+	}
+}
+
 // The command line, file and environment a composition writes, read by a
 // POSIX shell and loaded as lw loads them, give its pipelines back: every
 // preset, a second sink, a file's stage without its defaults, an integer for

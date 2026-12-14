@@ -38,7 +38,7 @@ type LogConfig struct {
 type LogFileConfig struct {
 	Directory      string  `toml:"directory" lw:"hint=dir" help:"where file and all write; the limits below delete only lw's files in it"`
 	Name           string  `toml:"name" help:"base name of the files"`
-	MaxSizeMB      int64   `toml:"max_size_mb" lw:"min=0" help:"size at which a file rotates; 0, no limit"`
+	MaxSizeMB      int64   `toml:"max_size_mb" lw:"min=0" help:"size at which a file rotates; 0, no limit, only with max_total_size_mb 0"`
 	MaxTotalSizeMB int64   `toml:"max_total_size_mb" lw:"min=0" help:"size of all lw's files there, beyond which the oldest go; 0, no limit"`
 	RetentionHours float64 `toml:"retention_hours" lw:"min=0" help:"hours a file is kept; 0 keeps them"`
 }

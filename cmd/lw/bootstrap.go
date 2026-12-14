@@ -195,18 +195,21 @@ func initializeLogger(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
+	// In every output mode: without a handler the writer prints each of its
+	// failures on standard error itself
+	logger.SetErrorHandler(reportLogFailure)
 	if logCfg.EnableFile {
 		if err := config.LogDir(logCfg.Directory, logCfg.Name+"."+logCfg.Extension); err != nil {
 			return fmt.Errorf("log file: %w", err)
 		}
-		logger.SetErrorHandler(reportLogFailure)
 	}
 	return logger.ApplyConfig(logCfg)
 }
 
-// reportLogFailure prints what the writer of lw's own log file fails at, a
-// rotation or a full disk, which that log cannot say: on standard error, the
-// first a minute, as a failing write repeats for every record
+// reportLogFailure prints what the writer of lw's own log fails at, a
+// rotation, a full disk or a closed console, which that log cannot say: on
+// standard error, the first a minute, as a failing write repeats for every
+// record
 func reportLogFailure(msg string) {
 	now := time.Now().UnixNano()
 	if next := logFailureAt.Load(); now >= next && logFailureAt.CompareAndSwap(next, now+int64(time.Minute)) {
@@ -267,8 +270,12 @@ func logConfig(cfg *config.Config) (*log.Config, error) {
 	default:
 		return nil, fmt.Errorf("invalid log output mode: %s", cfg.Logging.Output)
 	}
-	if err := logCfg.Validate(); err != nil || !logCfg.EnableFile {
-		return logCfg, err
+	if err := logCfg.Validate(); err != nil {
+		// The writer returns every setting it refuses, a line each
+		return nil, errors.New(oneLine(err))
+	}
+	if !logCfg.EnableFile {
+		return logCfg, nil
 	}
 	if err := config.CheckLogDir(logCfg.Directory, logCfg.Name+"."+logCfg.Extension); err != nil {
 		return nil, fmt.Errorf("log file: %w", err)
@@ -280,9 +287,9 @@ func configureFileLogging(logCfg *log.Config, cfg *config.Config) {
 	// lw's log is sparse, startup and warnings: one fsync a second at most,
 	// not ten, bounds what a crash loses without costing a busy disk
 	logCfg.FlushIntervalMs = 1000
-	// The limits delete lw's files alone, so the directory can be shared,
-	// with a file sink among others; files and links as the file sink's
-	logCfg.CleanupOwnFiles = true
+	// The limits delete lw's files alone, the writer's default, so the
+	// directory can be shared, with a file sink among others; files and links
+	// as the file sink's
 	logCfg.FileMode, logCfg.FollowSymlinks = 0o640, false
 	if cfg.Logging.File != nil {
 		logCfg.Directory = config.ExpandHome(cfg.Logging.File.Directory)

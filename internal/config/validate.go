@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"net/netip"
 	"path"
@@ -42,7 +41,7 @@ func ValidateConfig(cfg *Config) error {
 		if (l.Output == "file" || l.Output == "all") && l.File != nil {
 			writers[writes(l.File.Directory, l.File.Name)] = "logging.file"
 			if err := checkSizes(l.File.MaxSizeMB, l.File.MaxTotalSizeMB); err != nil {
-				errs = append(errs, &KeyError{"logging.file.max_total_size_mb", err})
+				errs = append(errs, At("logging.file", err))
 			}
 		}
 	}
@@ -575,18 +574,18 @@ func (o *FileSinkOptions) Check() error {
 	if o.MinDiskFreeMB < 0 {
 		o.MinDiskFreeMB = 100
 	}
-	if err := checkSizes(o.MaxSizeMB, o.MaxTotalSizeMB); err != nil {
-		return &KeyError{"max_total_size_mb", err}
-	}
-	return nil
+	return checkSizes(o.MaxSizeMB, o.MaxTotalSizeMB)
 }
 
-// checkSizes refuses a total below one file's size: the writer meets the
-// total by deleting the files it rotated out, never the one it writes, so
-// once that one passed the total alone every entry would be dropped
+// checkSizes refuses a total no one file's size fits in: the writer meets
+// the total by deleting whole files, the one it writes too once that passed
+// the total alone, so a size of 0, no limit, goes with a total of 0 only
 func checkSizes(maxSizeMB, maxTotalMB int64) error {
-	if maxTotalMB > 0 && maxSizeMB > maxTotalMB {
-		return fmt.Errorf("must be at least max_size_mb, %d, got %d", maxSizeMB, maxTotalMB)
+	switch {
+	case maxTotalMB > 0 && maxSizeMB == 0:
+		return &KeyError{"max_size_mb", fmt.Errorf("must be from 1 to max_total_size_mb, %d, got 0; 0, no limit, goes with a total of 0 only", maxTotalMB)}
+	case maxTotalMB > 0 && maxSizeMB > maxTotalMB:
+		return &KeyError{"max_total_size_mb", fmt.Errorf("must be at least max_size_mb, %d, got %d", maxSizeMB, maxTotalMB)}
 	}
 	return nil
 }
@@ -658,24 +657,6 @@ func checkKeys(m map[string]any, t reflect.Type, prefix string) error {
 		}
 	}
 	return errors.Join(errs...)
-}
-
-// checkFileKeys rejects keys the configuration file declares that Config does
-// not: a misspelled table path such as plugin_sinks.confg.tls would otherwise
-// drop the whole table. Plugin config maps are checked by Decode instead.
-func checkFileKeys(path string) error {
-	data, err := ReadRegular(path, MaxFileBytes)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	root, err := toml.NewParser(data).Parse()
-	if err != nil {
-		return err
-	}
-	return checkKeys(root, reflect.TypeOf(Config{}), "")
 }
 
 // ParseFile reads a configuration file's text, refusing the keys lw refuses

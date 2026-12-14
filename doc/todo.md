@@ -167,3 +167,41 @@ Test workflow: those four calls and the mode checks skipped on Windows, a
 reload by the file watch alone, `/dev/fd` passwords refused there, and the
 FIFO and signal tests behind `unix`. A Windows service, installer and package
 stay out of it.
+
+## Configuration
+
+### lw's own rules for a log file's name and retention
+
+- Priority: P3
+- Status: to review
+- Affected files: `internal/config/config.go`, `internal/config/validate.go`
+
+A file's `name`, a blank `logging.file.directory` and a `retention_hours` no
+duration holds pass the load, and the writer refuses them in its own words
+and under its own keys (`retention_period_hrs`; `max_total_size_kb` when it
+deletes a file being written). Closes with rules of lw's own, a `Check` for
+the name and the directory and a range for `retention_hours`, so the load
+names lw's key.
+
+### Review the reload path on config v0.4.0
+
+- Priority: P2
+- Status: to review
+- Affected files: `internal/config/loader.go`, `cmd/lw/reload.go`
+
+The loader now refuses unknown keys and runs the validator on every reload,
+the watcher's included, and lw dropped its own second read and second
+validation for it. No adversarial pass has gone over that path: a watched
+edit racing a signal, the validator reading the manager's state on the
+watcher's goroutine, and each event's log line. Closes with one such pass
+and a test for whatever it finds.
+
+### A test for `lw auth add-user`'s password minimum
+
+- Priority: P3
+- Status: open to contribution
+- Affected files: `cmd/lw/auth.go`, `cmd/lw/cli_test.go`
+
+`lw auth add-user` refuses a password under `auth.MinPasswordLen` itself, since the
+derivation it calls sets no minimum, and no test holds that check. Closes
+with one test that a shorter password is refused before anything is derived.

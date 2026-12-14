@@ -55,7 +55,7 @@ const (
 // The dialer's floor on the Argon2 cost a server may ask for, its ceiling
 // twice it: a hostile server could otherwise request a cheaply guessable
 // proof, or spend the dialer's memory; tests lower it.
-var minArgonTime, minArgonMemory uint32 = auth.DefaultArgonTime, auth.DefaultArgonMemory
+var minArgon = auth.DefaultCost()
 
 var errPinMismatch = errors.New("server certificate differs from the one the SCRAM login was bound to")
 
@@ -79,11 +79,6 @@ type authStep struct {
 type Credentials struct {
 	DecoyKey []byte
 	Users    []*auth.Credential
-}
-
-var credentialKeys = map[string]bool{
-	"username": true, "salt": true, "argon_time": true, "argon_memory": true,
-	"argon_threads": true, "stored_key": true, "server_key": true,
 }
 
 // LoadCredentials reads and validates a credentials file
@@ -120,8 +115,8 @@ func ParseCredentials(data []byte) (*Credentials, error) {
 	}
 	key, _ := root["decoy_key"].(string)
 	decoy, err := base64.StdEncoding.Strict().DecodeString(key)
-	if err != nil || len(decoy) < 32 {
-		return nil, errors.New("decoy_key must hold at least 32 base64-encoded bytes")
+	if err != nil || len(decoy) < auth.MinDecoyKeyLen {
+		return nil, fmt.Errorf("decoy_key must hold at least %d base64-encoded bytes", auth.MinDecoyKeyLen)
 	}
 	var users []map[string]any
 	switch v := root["users"].(type) {
@@ -140,12 +135,11 @@ func ParseCredentials(data []byte) (*Credentials, error) {
 	c := &Credentials{DecoyKey: decoy}
 	seen := make(map[string]bool, len(users))
 	for i, u := range users {
-		for k := range u {
-			if !credentialKeys[k] {
-				return nil, fmt.Errorf("users[%d]: unknown key %q", i, k)
-			}
-		}
 		cred, err := auth.ImportCredential(u)
+		if errors.Is(err, auth.ErrCredUnknownKey) {
+			// lw's words for a stray key, the file's own above too
+			err = errors.New(strings.TrimPrefix(err.Error(), "credential: "))
+		}
 		if err != nil {
 			return nil, fmt.Errorf("users[%d]: %w", i, err)
 		}
@@ -153,8 +147,7 @@ func ParseCredentials(data []byte) (*Credentials, error) {
 			return nil, fmt.Errorf("users[%d]: duplicate user %q", i, cred.Username)
 		}
 		seen[cred.Username] = true
-		if f := c.Users; len(f) > 0 && (f[0].ArgonTime != cred.ArgonTime || f[0].ArgonMemory != cred.ArgonMemory ||
-			f[0].ArgonThreads != cred.ArgonThreads || len(f[0].Salt) != len(cred.Salt)) {
+		if f := c.Users; len(f) > 0 && !f[0].SameProfile(cred) {
 			return nil, fmt.Errorf("users[%d] %q: Argon2 profile differs from %q's; all users must share one", i, cred.Username, f[0].Username)
 		}
 		c.Users = append(c.Users, cred)
@@ -225,7 +218,7 @@ func (c *Credentials) Rewrite(prev []byte) ([]byte, error) {
 
 // processDecoy is the decoy key of listeners without a credentials file:
 // one per process, so reloads keep unknown-user challenges stable
-var processDecoy = sync.OnceValue(func() []byte { key := make([]byte, 32); rand.Read(key); return key })
+var processDecoy = sync.OnceValue(func() []byte { key := make([]byte, auth.MinDecoyKeyLen); rand.Read(key); return key })
 
 // oneUser is a listener's only user, derived in memory at the dialers' floor
 // cost, the default outside tests
@@ -234,7 +227,7 @@ func oneUser(user, path string) (*Credentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	cred, err := auth.NewCredential(user, pw, auth.WithTime(minArgonTime), auth.WithMemory(minArgonMemory))
+	cred, err := auth.NewCredential(user, pw, auth.WithCost(minArgon))
 	if err != nil {
 		return nil, fmt.Errorf("auth: user %q: %w", user, err)
 	}
@@ -775,11 +768,10 @@ func (p *Policy) compileSCRAMDialer(o *config.AuthOptions) error {
 	if err != nil {
 		return err
 	}
-	d := &scramDialer{username: o.Username, password: password}
-	if _, err := d.client().StartAuthentication(); err != nil {
+	if err := auth.ValidateUsername(o.Username); err != nil {
 		return fmt.Errorf("auth: username %q: %w", o.Username, err)
 	}
-	p.dialer = d
+	p.dialer = &scramDialer{username: o.Username, password: password}
 	p.secrets = append(p.secrets, secretFile{"auth.password_file", o.PasswordFile})
 	return nil
 }
@@ -794,8 +786,7 @@ func (p *Policy) Unbind() {
 
 // client proves this dialer within its cost band, the floor to twice it
 func (d *scramDialer) client() *auth.ScramClient {
-	return auth.NewScramClient(d.username, d.password,
-		auth.WithMinArgonCost(minArgonTime, minArgonMemory), auth.WithMaxArgonCost(2*minArgonTime, 2*minArgonMemory))
+	return auth.NewScramClient(d.username, d.password, auth.WithMinArgonCost(minArgon.Time, minArgon.Memory))
 }
 
 // exchangeTCP runs the dialer side on conn; nothing is trusted until the
@@ -852,10 +843,6 @@ func (d *scramDialer) exchangeTCP(conn net.Conn, r *bufio.Reader, node string) (
 // it the server spends the dialer's memory and time
 func answer(c *auth.ScramClient, ch auth.ServerFirstMessage, bind auth.ExchangeOption) (auth.ClientFinalRequest, error) {
 	proof, err := c.ProcessServerFirstMessage(ch, bind)
-	if errors.Is(err, auth.ErrSCRAMParamsTooLarge) {
-		err = fmt.Errorf("%w: t=%d, %d KiB, over this dialer's t=%d, %d KiB",
-			err, ch.ArgonTime, ch.ArgonMemory, 2*minArgonTime, 2*minArgonMemory)
-	}
 	if err != nil {
 		return proof, fmt.Errorf("%w: %w", ErrRefused, err)
 	}

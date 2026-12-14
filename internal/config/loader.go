@@ -23,7 +23,6 @@ type Manager struct {
 	config   *lconfig.Config
 	path     string
 	explicit bool
-	read     bool           // the file was loaded once
 	specs    []pipelineSpec // command-line or environment pipelines, kept across reloads
 }
 
@@ -68,71 +67,61 @@ func Load(args Args) (*Manager, error) {
 		initial.Logging.Level = "warn"
 		initial.StatusReporter = false
 	}
-	var invalid error // the validator's problems, which lw prints a line each
 	cfg, err := lconfig.NewBuilder().
 		WithTarget(initial).
 		WithEnvPrefix("LOGWISP_").
 		WithArgs(args.Overrides).
 		WithFile(configPath).
+		// A misspelled table path would drop the whole table it heads: a key of the
+		// file no setting reads is refused as the file loads, at start and at a reload
+		WithStrictKeys().
 		WithTypedValidator(func(cfg *Config) error {
-			effective := *cfg // the builder keeps cfg; only the copy is replaced
-			if invalid = m.usePipelines(&effective); invalid == nil {
-				nameParts(&effective)
-				invalid = ValidateConfig(&effective)
+			// cfg is the validator's own, decoded for this call from the state to load
+			if err := m.usePipelines(cfg); err != nil {
+				return err
 			}
-			return invalid
+			nameParts(cfg)
+			return ValidateConfig(cfg)
 		}).
 		WithSecurityOptions(lconfig.SecurityOptions{
 			PreventPathTraversal: true,
 			// A file found without -c may lie in a directory others write, a
-			// shared one or another user's: only the user's own runs
+			// shared one or another user's: only the user's own or root's runs
 			EnforceFileOwnership: !isExplicit,
 			MaxFileSize:          MaxFileBytes,
 		}).
 		Build()
 	if err != nil {
+		// The library names the file, variable or flag itself, and refuses an
+		// owner or a mode for a found file alone
 		switch {
-		case invalid != nil:
-			return nil, fmt.Errorf("invalid configuration:\n%w", invalid)
-		case errors.Is(err, lconfig.ErrFileAccess):
-			// The library's own refusal of a discovered file another user owns
-			if !isExplicit && strings.Contains(fileError{err}.Error(), "not owned by current user") {
-				return nil, fmt.Errorf("config file %q, found without -c: %w; -c reads a file another user owns", configPath, fileError{err})
-			}
-			return nil, fmt.Errorf("config file %q: %w", configPath, fileError{err})
-		case !errors.Is(err, lconfig.ErrConfigNotFound):
-			return nil, fmt.Errorf("failed to load or validate config: %w", err)
-		}
-		if isExplicit {
-			return nil, fmt.Errorf("config file %q: %w", configPath, err)
+		case errors.Is(err, lconfig.ErrValidation):
+			return nil, fmt.Errorf("invalid configuration:\n%w", fileKeys(configPath, err))
+		case errors.Is(err, lconfig.ErrFileOwner):
+			return nil, fmt.Errorf("%w; it was found without -c, which reads a file another user owns", err)
+		case errors.Is(err, lconfig.ErrFileMode):
+			return nil, fmt.Errorf("%w; it was found without -c: chmod go-w it, or name it with -c", err)
+		case isExplicit || !errors.Is(err, lconfig.ErrConfigNotFound):
+			return nil, err
 		}
 		// A missing discovered default still permits valid CLI/env/default values.
 	}
-	m.read = err == nil
 	m.config = cfg
 	return m, nil
 }
 
-// fileError reads as a file's failure in lixenwraith/config's own words,
-// without the kinds it joins in, which name a parse error "file access denied"
-type fileError struct{ err error }
-
-func (f fileError) Unwrap() error { return f.err }
-
-func (f fileError) Error() string {
-	var words []string
-	var walk func(error)
-	walk = func(e error) {
-		if joined, ok := e.(interface{ Unwrap() []error }); ok {
-			for _, each := range joined.Unwrap() {
-				walk(each)
-			}
-		} else if e != lconfig.ErrFileAccess && e != lconfig.ErrDecode {
-			words = append(words, e.Error())
-		}
+// fileKeys words the keys of the file that the loader refused as unknown, a line
+// each; another error passes as it is
+func fileKeys(path string, err error) error {
+	unknown, ok := errors.AsType[*lconfig.UnknownKeysError](err)
+	if !ok || unknown.Source != lconfig.SourceFile {
+		return err
 	}
-	walk(f.err)
-	return strings.Join(words, "; ")
+	lines := make([]error, len(unknown.Keys))
+	for i, key := range unknown.Keys {
+		lines[i] = fmt.Errorf("unknown key %q", key)
+	}
+	return fmt.Errorf("config file %q: %w", path, errors.Join(lines...))
 }
 
 // BuiltIn reports whether the pipelines are lw's built-in pipe: no file, flag
@@ -142,8 +131,9 @@ func (m *Manager) BuiltIn() bool {
 	return !inFile && len(m.specs) == 0
 }
 
-// Snapshot validates a detached candidate before it is used to build a service.
-// Builder validators only run during Load, so every reload needs this check too.
+// Snapshot is a detached copy of the configuration, to build a service from.
+// What it copies passed the loader's key check and the validator when it was
+// loaded, at Load and at each reload.
 func (m *Manager) Snapshot() (*Config, error) {
 	value, err := m.config.AsStruct()
 	if err != nil {
@@ -166,12 +156,6 @@ func (m *Manager) Snapshot() (*Config, error) {
 			}
 		}
 	}
-	if err := checkFileKeys(m.path); err != nil {
-		return nil, fmt.Errorf("config file %q: %w", m.path, err)
-	}
-	if err := ValidateConfig(cfg); err != nil {
-		return nil, fmt.Errorf("validate configuration: %w", err)
-	}
 	return cfg, nil
 }
 
@@ -187,7 +171,6 @@ func Uninherit(pipelines []PipelineConfig, color string) {
 	}
 }
 
-// usePipelines replaces the file's or default pipelines with the spec ones.
 // nameParts names cfg's unnamed sources and sinks in copies of its lists, so
 // the loader's own value keeps what the file said
 func nameParts(cfg *Config) {
@@ -199,6 +182,7 @@ func nameParts(cfg *Config) {
 	}
 }
 
+// usePipelines replaces the file's or default pipelines with the spec ones
 func (m *Manager) usePipelines(cfg *Config) error {
 	if len(m.specs) == 0 {
 		return nil
@@ -213,12 +197,12 @@ func (m *Manager) usePipelines(cfg *Config) error {
 func (m *Manager) Reload() (*Config, error) {
 	// As at startup, a discovered default that does not exist is no error, so a
 	// file-less instance still rebuilds and rotates its certificates. Once read,
-	// its removal is one: the loader would keep the removed file's values.
+	// by a load or the watcher, its removal is one: the loader would keep the
+	// removed file's values.
 	err := m.config.LoadFile(m.path)
-	if err != nil && (m.explicit || m.read || !errors.Is(err, ErrConfigNotFound)) {
-		return nil, fmt.Errorf("reload %q: %w", m.path, fileError{err})
+	if err != nil && (m.explicit || m.config.Document() != nil || !errors.Is(err, ErrConfigNotFound)) {
+		return nil, fmt.Errorf("reload: %w", fileKeys(m.path, err))
 	}
-	m.read = m.read || err == nil
 	return m.Snapshot()
 }
 

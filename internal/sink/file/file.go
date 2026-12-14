@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -16,7 +17,6 @@ import (
 	"github.com/lixenwraith/log"
 )
 
-// init registers the component in plugin factory
 func init() {
 	if err := plugin.RegisterSink("file", NewFileSinkPlugin); err != nil {
 		panic(fmt.Sprintf("failed to register file sink: %v", err))
@@ -52,7 +52,6 @@ type FileSink struct {
 	diagnosedAt    atomic.Int64 // when the writer's next report is logged, in Unix nanoseconds
 }
 
-// NewFileSinkPlugin creates a file sink through plugin factory
 func NewFileSinkPlugin(
 	id string,
 	configMap map[string]any,
@@ -71,9 +70,9 @@ func NewFileSinkPlugin(
 	writerConfig.MaxTotalSizeKB = opts.MaxTotalSizeMB * 1000
 	writerConfig.MinDiskFreeKB = opts.MinDiskFreeMB * 1000
 	writerConfig.RetentionPeriodHrs = opts.RetentionHours
-	writerConfig.CleanupOwnFiles = true // the limits delete this sink's files alone
-	// Its group may read the files, as under the services' umask; a link at
-	// the path is refused at the open too, not only by CheckLogDir before it
+	// The limits delete this sink's files alone, the writer's default. Its
+	// group may read the files, as under the services' umask; a link at the
+	// path is refused at the open too, not only by CheckLogDir before it
 	writerConfig.FileMode, writerConfig.FollowSymlinks = 0o640, false
 	writerConfig.BufferSize = opts.BufferSize
 	writerConfig.FlushIntervalMs = opts.FlushIntervalMs
@@ -85,9 +84,10 @@ func NewFileSinkPlugin(
 	writerConfig.Format = "raw"
 
 	// Validated here, applied in Start: applying creates the directory and
-	// file, which lw --check and a rejected reload must not do
+	// file, which lw --check and a rejected reload must not do. Every setting
+	// the writer refuses reads on this sink's one line, "; " between them
 	if err := writerConfig.Validate(); err != nil {
-		return nil, fmt.Errorf("failed to initialize file writer: %w", err)
+		return nil, fmt.Errorf("failed to initialize file writer: %s", strings.ReplaceAll(err.Error(), "\n", "; "))
 	}
 	if err := config.CheckLogDir(writerConfig.Directory, writerConfig.Name+"."+writerConfig.Extension); err != nil {
 		return nil, fmt.Errorf("file sink: %w", err)
@@ -125,19 +125,16 @@ func NewFileSinkPlugin(
 	return fs, nil
 }
 
-// Capabilities returns supported capabilities
 func (fs *FileSink) Capabilities() []core.Capability {
 	return []core.Capability{
 		core.CapSessionAware, // Single output session
 	}
 }
 
-// Input returns the channel for sending transport events
 func (fs *FileSink) Input() chan<- core.TransportEvent {
 	return fs.input
 }
 
-// Start begins the processing loop for the sink
 func (fs *FileSink) Start(ctx context.Context) error {
 	c := fs.writerConfig
 	if err := config.LogDir(c.Directory, c.Name+"."+c.Extension); err != nil {
@@ -172,7 +169,6 @@ func (fs *FileSink) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop gracefully shuts down the sink
 func (fs *FileSink) Stop() {
 	fs.logger.Info("msg", "Stopping file sink",
 		"component", "file_sink",
@@ -215,7 +211,6 @@ func (fs *FileSink) diagnose(msg string) {
 	}
 }
 
-// GetStats returns the sink's statistics
 func (fs *FileSink) GetStats() sink.SinkStats {
 	return sink.SinkStats{
 		ID:             fs.id,

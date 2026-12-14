@@ -68,13 +68,14 @@ clients and tokens, and file positions stay, and the next entry takes the new
 flows. A flow that does not build logs `Invalid flow in reload configuration,
 keeping current service`. A rebuild validates a detached snapshot and builds
 a new service **before** tearing the old one down, so a bad configuration
-leaves the running service intact. An invalid one logs `Failed to read reload
-configuration` with the validator's `validate configuration: <key path>: ...`
-error; so does a file left without pipelines, emptied or cut short while it
-was written, where lw's built-in pipe would take their place. One whose files
-fail when its plugins are built (a missing
-certificate, an unreadable credentials file) logs `Failed to bootstrap new
-service, keeping old service running`.
+leaves the running service intact. An invalid one is refused as it is read,
+watched or signalled, and logs `Failed to read reload configuration` with the
+validator's problems as its error, `<key path>: ...` each; so does a file
+holding a key lw does not know, and one left without pipelines, emptied or cut
+short while it was written, where lw's built-in pipe would take their place.
+One whose files fail when its plugins are built (a missing certificate, an
+unreadable credentials file) logs `Failed to bootstrap new service, keeping
+old service running`.
 
 What reload does *not* do:
 

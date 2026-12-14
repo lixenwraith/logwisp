@@ -33,7 +33,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	minArgonTime, minArgonMemory = 1, 64 // test verifiers use a cheap profile
+	minArgon.Time, minArgon.Memory = 1, 64 // test verifiers use a cheap profile
 	os.Exit(m.Run())
 }
 
@@ -409,28 +409,45 @@ func TestPreAuthInputIsCapped(t *testing.T) {
 	}
 }
 
-// A dialer refuses a challenge below its Argon2 floor or over twice it before
-// computing a proof: a hostile server obtains no cheaply guessable proof, and
-// spends none of the dialer's memory.
-func TestDialerRefusesAChallengeOutsideItsCostBand(t *testing.T) {
-	f := newFixture(t) // verifiers at t=1, m=64 KiB
-	l := f.listener(t, config.AuthOptions{}, f.serverTLS, config.Listener, TCP)
-	d := f.dialer(t, "edge-01", "edge-01-secret")
-	t.Cleanup(func() { minArgonTime, minArgonMemory = 1, 64 })
-	for _, floor := range []struct {
-		time, memory uint32
+// A dialer answers a challenge from its Argon2 floor to twice it and refuses
+// one outside before computing a proof, naming the bound once: a hostile
+// server obtains no cheaply guessable proof, and spends none of the dialer's
+// memory.
+func TestDialerAnswersAChallengeFromItsFloorToTwiceIt(t *testing.T) {
+	f := newFixture(t)
+	t.Cleanup(func() { minArgon.Time, minArgon.Memory = 1, 64 })
+	o := config.AuthOptions{Username: "edge-01", PasswordFile: f.write(t, "one.pass", "edge-01-secret\n")}
+	for _, server := range []struct {
+		time, memory uint32 // against a dialer's floor of t=2, 64 KiB
 		want         error
 	}{
-		{auth.DefaultArgonTime, auth.DefaultArgonMemory, auth.ErrSCRAMParamsTooSmall},
-		{1, 16, auth.ErrSCRAMParamsTooLarge},
+		{2, 64, nil}, {4, 128, nil},
+		{5, 64, auth.ErrSCRAMParamsTooLarge}, {2, 129, auth.ErrSCRAMParamsTooLarge},
+		{1, 64, auth.ErrSCRAMParamsTooSmall}, {2, 63, auth.ErrSCRAMParamsTooSmall},
 	} {
-		minArgonTime, minArgonMemory = floor.time, floor.memory
-		if _, _, err := f.connect(t, l, f.serverTLS, d, nil); !errors.Is(err, floor.want) {
-			t.Fatalf("floor t=%d m=%d: %v, want %v", floor.time, floor.memory, err, floor.want)
+		minArgon.Time, minArgon.Memory = server.time, server.memory // a listener's one user is derived at the floor
+		l := f.listener(t, o, f.serverTLS, config.Listener, TCP)
+		minArgon.Time, minArgon.Memory = 2, 64
+		_, _, err := f.connect(t, l, f.serverTLS, f.dialer(t, "edge-01", "edge-01-secret"), nil)
+		if !errors.Is(err, server.want) || (err == nil) != (l.allowed.Load() == 1) {
+			t.Errorf("server t=%d m=%d: %v, %d logins, want %v", server.time, server.memory, err, l.allowed.Load(), server.want)
+		}
+		if server.want == auth.ErrSCRAMParamsTooLarge && strings.Count(err.Error(), "t=4, 128 KiB") != 1 {
+			t.Errorf("server t=%d m=%d: the ceiling is not named once: %v", server.time, server.memory, err)
 		}
 	}
-	if n := l.allowed.Load(); n != 0 {
-		t.Fatalf("logins = %d, want 0", n)
+}
+
+// A dialer's name is held to the rule of a user's when the plugin is built,
+// not at its first login
+func TestDialerNameIsCheckedWhenBuilt(t *testing.T) {
+	f := newFixture(t)
+	pw := f.write(t, "named.pass", "edge-01-secret\n")
+	for _, name := range []string{"edge,01", "edge=01", "edge\t01"} {
+		_, err := New(&config.AuthOptions{Type: MethodSCRAM, Username: name, PasswordFile: pw}, f.clientTLS, nil, config.Dialer, TCP)
+		if !errors.Is(err, auth.ErrSCRAMInvalidUsername) {
+			t.Errorf("dialer named %q: %v", name, err)
+		}
 	}
 }
 
@@ -866,16 +883,29 @@ func TestCredentialsFileValidation(t *testing.T) {
 	stronger.ArgonTime = 2
 	mixed, _ := (&Credentials{DecoyKey: c.DecoyKey, Users: []*auth.Credential{c.Users[0], stronger}}).Marshal()
 	for name, tc := range map[string]struct{ contents, want string }{
-		"no decoy key":     {decoyLine.ReplaceAllString(valid, ""), "decoy_key must hold"},
-		"short decoy":      {decoyLine.ReplaceAllString(valid, "decoy_key = \"AAAA\"\n"), "decoy_key must hold"},
-		"no users":         {decoyLine.FindString(valid), "no users"},
-		"duplicate":        {strings.Replace(valid, `"edge-02"`, `"edge-01"`, 1), "duplicate user"},
-		"unknown user key": {strings.Replace(valid, "argon_time", "comment = 1\nargon_time", 1), `unknown key "comment"`},
-		"unknown file key": {"comment = 1\n" + valid, `unknown key "comment"`},
-		"mixed profile":    {string(mixed), "profile differs"},
+		"no decoy key":  {decoyLine.ReplaceAllString(valid, ""), "decoy_key must hold"},
+		"short decoy":   {decoyLine.ReplaceAllString(valid, "decoy_key = \"AAAA\"\n"), "decoy_key must hold"},
+		"no users":      {decoyLine.FindString(valid), "no users"},
+		"duplicate":     {strings.Replace(valid, `"edge-02"`, `"edge-01"`, 1), "duplicate user"},
+		"mixed profile": {string(mixed), "profile differs"},
 	} {
 		if _, err := ParseCredentials([]byte(tc.contents)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: error %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// A stray key reads the same in a user's table, where the library finds it,
+// as at the top of the file, where lw does
+func TestAStrayCredentialKeyReadsTheSameWherever(t *testing.T) {
+	data, err := os.ReadFile(newFixture(t).creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, user := "comment = 1\n"+string(data), strings.Replace(string(data), "argon_time", "comment = 1\nargon_time", 1)
+	for contents, want := range map[string]string{file: `unknown key "comment"`, user: `users[0]: unknown key "comment"`} {
+		if _, err := ParseCredentials([]byte(contents)); err == nil || err.Error() != want {
+			t.Errorf("error %v, want %s", err, want)
 		}
 	}
 }

@@ -38,6 +38,12 @@ func TestWatchErrorsDoNotTriggerReloadAndChangesAreCoalesced(t *testing.T) {
 	if collectConfigChanges("", changes) {
 		t.Fatal("closed channel triggered a reload")
 	}
+	// A mode change is news alone; the edit that came with it reloads
+	edited := make(chan string, 1)
+	edited <- "color"
+	if !collectConfigChanges(lconfig.EventPermissionsChanged, edited) {
+		t.Fatal("an edit that came with a mode change did not reload")
+	}
 }
 
 // The shipped file defines no pipeline, so lw keeps its built-in pipe

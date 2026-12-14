@@ -133,7 +133,8 @@ Options, each as type and default:
   load: both would rotate the same files.
 - `max_size_mb` (int, `100`): rotate when the active file reaches this size.
 - `max_total_size_mb` (int, `1000`): above this total, the sink's oldest files
-  are deleted; at least `max_size_mb`, as the file being written never is.
+  are deleted; at least `max_size_mb`, as a file past the total alone would
+  be deleted whole.
 - `min_disk_free_mb` (int, `100`): the sink's oldest files are deleted to
   keep this much space free, and nothing is written while that fails. `0`
   means none, filling the disk, and a negative value means `100`.
@@ -141,9 +142,10 @@ Options, each as type and default:
   deleted; `0` keeps them.
 - `buffer_size` (int, `1000`): sink input queue depth, and the depth of the
   internal writer's queue, which drops when full. A record there holds the
-  entries queued together, up to 4 KiB of them. A record dropped there, or
-  refused by the disk, counts in `dropped_records`, and `total_processed`
-  still counts its entries. At most `1048576`.
+  entries queued together, up to 4 KiB of them. A record dropped there,
+  refused by the disk, or deleted with a file it took past `max_total_size_mb`
+  alone, counts in `dropped_records`, and `total_processed` still counts its
+  entries. At most `1048576`.
 - `flush_interval_ms` (int, `100`): forced flush interval: the file is synced
   to disk at most this often, and only when written since; an idle sink makes
   no fsync calls.

@@ -148,7 +148,7 @@ func TestValidateConfigNamesThePath(t *testing.T) {
 		"pipelines[0].flow.heartbeat.interval_ms: must be at least 100, got 10": func(c *Config) {
 			c.Pipelines[0].Flow.Heartbeat = &HeartbeatConfig{IntervalMS: 10}
 		},
-		// the writer never deletes the file it writes: past the total alone, it would stop
+		// the writer deletes whole files, the one it writes too once it passed the total alone
 		"pipelines[0].plugin_sinks[out].config.max_total_size_mb: must be at least max_size_mb, 100, got 50": func(c *Config) {
 			c.Pipelines[0].PluginSinks[0] = PluginSinkConfig{ID: "out", Type: "file",
 				Config: map[string]any{"directory": "d", "name": "n", "max_total_size_mb": int64(50)}}

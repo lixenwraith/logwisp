@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	lconfig "github.com/lixenwraith/config"
 	"github.com/lixenwraith/logwisp/internal/testutil"
 )
 
@@ -52,38 +53,49 @@ func TestAFileNamesItsPartsAsSpecsDo(t *testing.T) {
 	}
 }
 
-// A file that does not parse says where, found or named, and is no access
-// refusal: the loader's kinds are not its words
+// A file that does not parse says where once, on one line, found or named,
+// and is no refusal of its owner
 func TestAParseErrorReadsAsOne(t *testing.T) {
 	isolateConfig(t)
 	testutil.WriteFile(t, "logwisp.toml", "quiet = \"unterminated\n")
 	for _, args := range []Args{{}, {File: "logwisp.toml"}} {
 		_, err := Load(args)
-		if err == nil || !strings.Contains(err.Error(), "at line 1") || strings.Contains(err.Error(), "access") || strings.Contains(err.Error(), "owns") {
+		if err == nil || !strings.Contains(err.Error(), "at line 1") || strings.Count(err.Error(), "logwisp.toml") != 1 ||
+			strings.Contains(err.Error(), "\n") || strings.Contains(err.Error(), "owns") {
 			t.Errorf("%+v: %v", args, err)
 		}
 	}
 }
 
-// A file found without -c must be the user's own: another user may have put
-// it in a directory both can write. -c reads it whoever owns it.
+// A file found without -c must be the user's own or root's, and its owner's
+// alone to write: another user may have put it in a directory both can write.
+// -c reads it whoever owns it.
 func TestFoundFileOfAnotherUserIsRefused(t *testing.T) {
+	isolateConfig(t)
+	testutil.WriteFile(t, "logwisp.toml", "[logging]\nlevel = \"debug\"\n")
+	refused := func(hint string) {
+		t.Helper()
+		_, err := Load(Args{})
+		if err == nil || strings.Count(err.Error(), "logwisp.toml") != 1 || !strings.Contains(err.Error(), "found without -c") || !strings.Contains(err.Error(), hint) {
+			t.Fatalf("found file: %v", err)
+		}
+		m, err := Load(Args{File: "logwisp.toml"})
+		if err != nil {
+			t.Fatalf("named with -c: %v", err)
+		}
+		m.Close()
+	}
+	if err := os.Chmod("logwisp.toml", 0o664); err != nil {
+		t.Fatal(err)
+	}
+	refused("chmod go-w")
 	if os.Geteuid() != 0 {
 		t.Skip("giving a file to another user needs root")
 	}
-	isolateConfig(t)
-	testutil.WriteFile(t, "logwisp.toml", "[logging]\nlevel = \"debug\"\n")
-	if err := os.Chown("logwisp.toml", 65534, 65534); err != nil {
+	if err := errors.Join(os.Chmod("logwisp.toml", 0o600), os.Chown("logwisp.toml", 65534, 65534)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(Args{}); err == nil || !strings.Contains(err.Error(), "found without -c") {
-		t.Fatalf("found file of another user: %v", err)
-	}
-	m, err := Load(Args{File: "logwisp.toml"})
-	if err != nil {
-		t.Fatalf("named with -c: %v", err)
-	}
-	m.Close()
+	refused("another user owns")
 }
 
 func TestLoadPrecedenceAndDetachedSnapshots(t *testing.T) {
@@ -96,7 +108,7 @@ func TestLoadPrecedenceAndDetachedSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	if unknown := m.config.UnknownCLIKeys(); len(unknown) != 0 {
+	if unknown := m.config.UnknownKeys(lconfig.SourceCLI); len(unknown) != 0 {
 		t.Fatalf("path flags reached schema parser: %v", unknown)
 	}
 	first, err := m.Snapshot()
@@ -127,7 +139,7 @@ func TestMissingFilesDoNotHideInvalidOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Close()
-	if _, err := Load(Args{File: "missing.toml"}); !errors.Is(err, ErrConfigNotFound) {
+	if _, err := Load(Args{File: "missing.toml"}); !errors.Is(err, ErrConfigNotFound) || strings.Count(err.Error(), "missing.toml") != 1 {
 		t.Fatalf("missing explicit path: %v", err)
 	}
 	if _, err := Load(Args{Overrides: []string{"--logging.file.max_size_mb=1.5"}}); err == nil || errors.Is(err, ErrConfigNotFound) {
@@ -156,10 +168,13 @@ func TestReloadReadsDiskValidatesAndPreservesOldSnapshots(t *testing.T) {
 	if err != nil || next.StatusReporter || !old.StatusReporter || next.ConfigFile != old.ConfigFile {
 		t.Fatalf("disk reload/snapshot ownership: %+v %v", next, err)
 	}
-	// Builder validators do not run on LoadFile; Snapshot must run them again.
+	// The validator refuses the file as it loads, so the loader keeps the last good one
 	testutil.WriteFile(t, "reload.toml", "pipelines = []\n")
 	if _, err := m.Reload(); err == nil || !strings.Contains(err.Error(), "no pipelines") {
 		t.Fatalf("semantically invalid reload accepted: %v", err)
+	}
+	if kept, err := m.Snapshot(); err != nil || kept.StatusReporter || len(kept.Pipelines) == 0 {
+		t.Fatalf("refused reload replaced the last good values: %+v %v", kept, err)
 	}
 	if len(next.Pipelines) == 0 || !old.StatusReporter {
 		t.Fatal("invalid edit changed a published snapshot")
@@ -279,14 +294,11 @@ port = 9000
 }
 
 // A misspelled table path above a plugin's config drops that whole table, so
-// the file itself is checked too.
+// the file's own keys are checked as it loads, at start and at a reload, which
+// keeps the configuration loaded before
 func TestConfigFileRejectsUnknownKeys(t *testing.T) {
 	isolateConfig(t)
-	for key, body := range map[string]string{
-		"pipelines[0].plugin_sinks[0].confg": "[pipelines.plugin_sinks.confg.tls]\nenabled = true",
-		"logging.levle":                      "[logging]\nlevle = \"debug\"",
-	} {
-		testutil.WriteFile(t, "typo.toml", `[[pipelines]]
+	const good = `[[pipelines]]
 name = "typo"
 [[pipelines.plugin_sources]]
 id = "in"
@@ -296,16 +308,29 @@ id = "out"
 type = "tcp"
 [pipelines.plugin_sinks.config]
 port = 9000
-`+body+"\n")
+`
+	for key, body := range map[string]string{
+		"pipelines[0].plugin_sinks[0].confg": "[pipelines.plugin_sinks.confg.tls]\nenabled = true",
+		"logging.levle":                      "[logging]\nlevle = \"debug\"",
+	} {
+		want := `config file "typo.toml": unknown key "` + key + `"`
+		testutil.WriteFile(t, "typo.toml", good+body+"\n")
+		if m, err := Load(Args{File: "typo.toml"}); err == nil || !strings.HasSuffix(err.Error(), "\n"+want) {
+			t.Errorf("unknown key %s at start: loaded %v, err = %v", key, m != nil, err)
+		}
+		testutil.WriteFile(t, "typo.toml", good)
 		m, err := Load(Args{File: "typo.toml"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = m.Snapshot()
-		m.Close()
-		if err == nil || !strings.Contains(err.Error(), `"`+key+`"`) {
-			t.Errorf("unknown key %s: err = %v", key, err)
+		testutil.WriteFile(t, "typo.toml", "color = \"always\"\n"+good+body+"\n")
+		if _, err := m.Reload(); err == nil || err.Error() != "reload: "+want {
+			t.Errorf("unknown key %s at a reload: err = %v", key, err)
 		}
+		if kept, err := m.Snapshot(); err != nil || kept.Color != "auto" {
+			t.Errorf("unknown key %s: the refused reload left color %q, %v", key, kept.Color, err)
+		}
+		m.Close()
 	}
 }
 

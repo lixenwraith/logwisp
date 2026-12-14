@@ -45,3 +45,11 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   from `git describe` passes `--match 'v[0-9]*'`, as the Makefile and
   `lw-deploy.sh` do; without it a build of main reads `nightly-N-gHASH`. A
   pull request that changes `release.yml` runs its jobs and publishes nothing.
+- A test that needs another user runs from a root shell without sudo:
+  `go test -c -o <file> <package>`, then
+  `setpriv --reuid 65534 --regid 65534 --clear-groups <file>` from a
+  directory that user can enter. A test run with `HOME` moved keeps `GOPATH`
+  and `GOCACHE` as they were, or the toolchain downloads again.
+- lw's tests pass against a config library whose answers changed: what an
+  operator reads is held by running the binary on a fixed list of broken
+  files and comparing the lines and exit codes with the release before.

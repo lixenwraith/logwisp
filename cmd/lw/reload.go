@@ -27,8 +27,17 @@ func collectConfigChanges(first string, changes <-chan string) bool {
 }
 
 func reportConfigEvent(event string) bool {
-	if event == lconfig.EventFileDeleted || event == lconfig.EventPermissionsChanged ||
-		event == lconfig.EventReloadTimeout || strings.HasPrefix(event, lconfig.EventReloadError+":") {
+	// An edit the loader refused reads as a signal's refused reload: the prior configuration stays
+	if problems, refused := strings.CutPrefix(event, lconfig.EventReloadError+":"); refused {
+		logger.Error("msg", "Failed to read reload configuration", "error", problems, "action", "keeping current service")
+		return false
+	}
+	switch event {
+	case lconfig.EventPermissionsChanged:
+		// The mode is news of its own: an edit that came with it has its own events
+		logger.Warn("msg", "Configuration file mode changed", "action", "its content still applies")
+		return false
+	case lconfig.EventFileDeleted, lconfig.EventReloadTimeout:
 		logger.Warn("msg", "Configuration update not applied", "event", event, "action", "keeping current service")
 		return false
 	}
