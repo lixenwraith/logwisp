@@ -196,6 +196,20 @@ edit racing a signal, the validator reading the manager's state on the
 watcher's goroutine, and each event's log line. Closes with one such pass
 and a test for whatever it finds.
 
+### Plugin options in the file keep their TOML type
+
+- Priority: P2
+- Status: needs decision
+- Affected files: `internal/config/schema.go` (`coerce`, `coerceValue`),
+  `internal/config/loader.go`
+
+A setting or a pipeline field in the file keeps its TOML type, which
+lixenwraith/config holds it to, but a plugin's `config` table passes through
+`coerce`, which converts text and a whole float for the command line's specs
+and the composer's JSON: `max_size_mb = "5"` loads there and is refused as
+`interval_ms = "1000"`. Closes with a file's plugin options taking their TOML
+type alone, specs and JSON converting as now; the choice is whether to.
+
 ### A test for `lw auth add-user`'s password minimum
 
 - Priority: P3

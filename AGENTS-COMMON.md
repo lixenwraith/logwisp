@@ -1,4 +1,4 @@
-# AGENTS-COMMON 261211
+# AGENTS-COMMON 261213
 
 This is a contract, not a suggestion.
 
@@ -118,6 +118,9 @@ The working rules every lixenwraith repository shares. Each repository's
   gap.
 - The repository describes the architecture, never a machine: docs, scripts and
   examples use placeholders for addresses, node names and credentials.
+- A doc quotes neither the owner nor a contributor unless the task asks for that
+  quote: it states a decision as the rule or the fact it set, in its own words,
+  with no name or date crediting it.
 
 ## Commits and PRs
 

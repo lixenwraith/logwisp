@@ -321,6 +321,12 @@ Each TOML type, its Go type, and its command-line / environment form:
   relative path starts at lw's working directory. The configuration file's own
   path (`-c`, `LOGWISP_CONFIG_*`) is read as typed.
 
+In the file a key takes its own TOML type: `quiet = "true"`, `interval_ms =
+"1000"` and `interval_ms = 1000.0` are refused (`quiet: takes true or false`),
+and so is a string where an array belongs. A number key takes an integer too. A
+plugin's `config` table is read by lw's own schema, which converts text and a
+whole float as a pipeline spec's options are converted.
+
 Integer keys refuse fractions and out-of-range values; number keys refuse inf
 and NaN. A suffix names a key's unit: `_ms` milliseconds, `_mb` megabytes of
 1,000,000 bytes, `_bytes` bytes, `_hours` hours. Configuration files are TOML
