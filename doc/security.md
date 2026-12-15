@@ -38,8 +38,9 @@ configure it, and — equally important — what it does not yet do.
   - a document creates at most 65536 tables, so a small file cannot exhaust
     memory, and unescaped control characters are refused in strings and
     comments;
-  - a string in the file is one list entry, so a filter pattern holding a
-    comma is not split into patterns that match nothing;
+  - a value in the file keeps its TOML type: a string where a list belongs is
+    refused, so a filter pattern holding a comma is never split into patterns
+    that match nothing, and text is no number or switch;
   - the file must be a regular file and is opened without blocking, so a
     FIFO in its place fails a reload rather than hanging it;
   - a file found without `-c` or a `LOGWISP_CONFIG_*` variable must belong to
