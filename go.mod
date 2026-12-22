@@ -8,7 +8,7 @@ require (
 	github.com/lixenwraith/config v0.8.0
 	github.com/lixenwraith/log v0.5.1
 	github.com/lixenwraith/terminal v0.12.0
-	github.com/lixenwraith/toml v0.11.0
+	github.com/lixenwraith/toml v0.13.0
 	golang.org/x/term v0.49.0
 )
 
