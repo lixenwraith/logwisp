@@ -1,8 +1,8 @@
 // Package netacl is the address seam of the network listeners, beside tlsx
 // and authz: a Policy reads its trusted proxies' PROXY headers, refuses a peer
 // by address or connection count before TLS, and an HTTP request past its rate
-// or from a forwarded client the rules refuse. Its Table also throttles SCRAM.
-// New returns nil when nothing is set; every method tolerates a nil receiver.
+// or from a forwarded client the rules refuse. Its limits are auth's, as SCRAM's
+// are. New returns nil when nothing is set; every method tolerates a nil receiver.
 package netacl
 
 import (
@@ -28,6 +28,7 @@ import (
 	"github.com/lixenwraith/logwisp/internal/core"
 	"github.com/lixenwraith/logwisp/internal/tlsx"
 
+	"github.com/lixenwraith/auth/limit"
 	"github.com/lixenwraith/log"
 )
 
@@ -71,7 +72,9 @@ const (
 type Policy struct {
 	allow, deny, proxyFrom []netip.Prefix
 	headerWait             time.Duration // for a proxy's header: tlsx.HandshakeTimeout
-	conns, requests        *Table        // max_connections_per_client, requests_per_second_per_client
+	conns, requests        *limit.Table  // per client: maxConns at once, rps a second
+	maxConns               int
+	rps                    float64
 	rep                    *Reporter
 
 	denied, limited, headers atomic.Uint64
@@ -112,7 +115,7 @@ func New(o *config.ACLOptions, host string, kind Kind, r *Reporter) (*Policy, er
 		}
 		return rules, nil
 	}
-	p := &Policy{headerWait: tlsx.HandshakeTimeout, rep: r}
+	p := &Policy{headerWait: tlsx.HandshakeTimeout, rep: r, maxConns: int(o.MaxConnectionsPerClient), rps: rps}
 	if p.proxyFrom, err = compile("proxy_from", network, o.ProxyFrom); err != nil {
 		return nil, err
 	}
@@ -125,11 +128,11 @@ func New(o *config.ACLOptions, host string, kind Kind, r *Reporter) (*Policy, er
 	if p.deny, err = compile("deny", network, o.Deny); err != nil {
 		return nil, err
 	}
-	if o.MaxConnectionsPerClient > 0 {
-		p.conns = NewTable(0, 0, int(o.MaxConnectionsPerClient), 0)
+	if p.maxConns > 0 {
+		p.conns = limit.New(limit.Limits{Slots: p.maxConns})
 	}
 	if rps > 0 {
-		p.requests = NewTable(max(rps, 1), rps, 0, 0) // a second's worth, at least one
+		p.requests = limit.New(limit.Limits{Burst: max(rps, 1), Rate: rps}) // a second's worth, at least one
 	}
 	p.logStartup(host, widened)
 	return p, nil
@@ -372,7 +375,7 @@ func (l *listener) admit(c net.Conn) {
 		return
 	}
 	if l.p.conns != nil {
-		key := Key(addr)
+		key := limit.Addr(addr)
 		if !l.p.conns.Take(key) {
 			l.p.refuse(c, &l.p.limited, "max_connections_per_client")
 			return
@@ -425,15 +428,14 @@ func (p *Policy) Requests(next http.Handler, client func(*http.Request) string) 
 	if client == nil {
 		client = func(r *http.Request) string { return r.RemoteAddr }
 	}
-	retry := strconv.FormatFloat(math.Ceil(1/p.requests.rate), 'f', 0, 64) // until a request's token is back
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		addr, _ := ParseHost(client(r))
-		if !p.requests.Take(Key(addr)) {
+		if key := limit.Addr(addr); !p.requests.Take(key) {
 			p.limited.Add(1)
 			p.rep.Refused("Request refused by acl", func() []any {
 				return p.fields(client(r), ContextPeerAddr(r.Context()), "requests_per_second_per_client")
 			})
-			w.Header().Set("Retry-After", retry)
+			w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(p.requests.Wait(key).Seconds())))))
 			http.Error(w, "too many requests", http.StatusTooManyRequests)
 			return
 		}
@@ -649,10 +651,10 @@ func (p *Policy) Describe() string {
 		s += fmt.Sprintf(" proxy_protocol=required proxy_from=%d", len(p.proxyFrom))
 	}
 	if p.conns != nil {
-		s += fmt.Sprintf(" max_connections_per_client=%d", p.conns.slots)
+		s += fmt.Sprintf(" max_connections_per_client=%d", p.maxConns)
 	}
 	if p.requests != nil {
-		s += fmt.Sprintf(" requests_per_second_per_client=%g", p.requests.rate)
+		s += fmt.Sprintf(" requests_per_second_per_client=%g", p.rps)
 	}
 	return s
 }
