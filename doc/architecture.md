@@ -58,7 +58,7 @@ Package map:
   plugins: `Admit`, `AuthorizeRequest`, `Greet`, `Prepare`; `Authorize`
   refuses under `scram`.
 - `internal/netacl`: a listener's `acl` block: address rules, PROXY headers
-  and per-client limits; its `Table` is SCRAM throttling's limiter too.
+  and per-client limits, which are `auth/limit`'s, as SCRAM throttling's is.
 - `internal/session`: session manager and per-instance proxy.
 - `internal/core`: shared types (`LogEntry`, `TransportEvent`, the viewer's
   `Tap`), the level table `core.Levels`, capabilities, constants, and

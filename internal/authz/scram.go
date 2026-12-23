@@ -30,6 +30,8 @@ import (
 
 	"github.com/lixenwraith/auth"
 	"github.com/lixenwraith/auth/bearer"
+	"github.com/lixenwraith/auth/limit"
+	"github.com/lixenwraith/auth/login"
 	"github.com/lixenwraith/auth/token"
 	"github.com/lixenwraith/toml"
 	"golang.org/x/term"
@@ -398,9 +400,10 @@ type scramListener struct {
 	lifetime time.Duration
 	proxy    *proxyMode
 	server   atomic.Pointer[auth.ScramServer]
-	// limit bounds attempts per client: failed or abandoned exchanges drain
-	// its bucket (successes are refunded), and limitPending may be unfinished
-	limit *netacl.Table
+	// logins runs server's exchanges under a limit per client: failed or
+	// abandoned ones drain its bucket (successes are refunded), and limitPending
+	// may be unfinished
+	logins login.Server
 
 	throttled       atomic.Uint64
 	busy            atomic.Uint64
@@ -414,7 +417,9 @@ func (p *Policy) compileSCRAM(o *config.AuthOptions, tlsCfg *tls.Config) error {
 	if o.Identity != "" {
 		p.identity = o.Identity // binds the certificate to the user
 	}
-	l := &scramListener{limit: netacl.NewTable(limitBurst, limitRate, limitPending, auth.ScramMaxHandshakes)}
+	l := &scramListener{}
+	l.logins = login.Server{Scram: l.server.Load, Limit: limit.New(limit.Limits{
+		Burst: limitBurst, Rate: limitRate, Slots: limitPending, Pool: auth.ScramMaxHandshakes})}
 	var err error
 	if len(o.TrustedProxies) > 0 {
 		if l.proxy, err = parseProxies(o.TrustedProxies); err != nil {
@@ -483,64 +488,46 @@ func (p *Policy) Close() {
 
 // begin opens an exchange for a peer: throttling, then the challenge. On
 // failure, status is the HTTP answer and public the only detail sent.
-func (p *Policy) begin(ip netacl.Client, first json.RawMessage) (challenge auth.ServerFirstMessage, status int, public string, err error) {
+func (p *Policy) begin(ip limit.Key, first json.RawMessage) (challenge auth.ServerFirstMessage, status int, public string, err error) {
 	l := p.listener
 	var req auth.ClientFirstRequest
 	if err := json.Unmarshal(first, &req); err != nil {
 		p.rejected.Add(1)
 		return challenge, http.StatusBadRequest, "malformed request", fmt.Errorf("%w: malformed client-first message", ErrRefused)
 	}
-	if !l.limit.Take(ip) {
+	challenge, err = l.logins.Begin(ip, req)
+	switch {
+	case errors.Is(err, login.ErrThrottled):
 		l.throttled.Add(1)
 		return challenge, http.StatusTooManyRequests, "too many attempts", fmt.Errorf("%w: %s throttled", ErrRefused, ip)
-	}
-	s := l.server.Load()
-	if s == nil {
-		l.limit.Release(ip)
-		l.busy.Add(1)
-		return challenge, http.StatusServiceUnavailable, "busy", errors.New("auth: scram server is not running")
-	}
-	challenge, err = s.ProcessClientFirstMessage(req.Username, req.ClientNonce)
-	if err != nil {
-		l.limit.Release(ip)
-	}
-	switch {
-	case errors.Is(err, auth.ErrSCRAMTooManyHandshakes), errors.Is(err, auth.ErrSCRAMStopped):
-		l.busy.Add(1)
-		return challenge, http.StatusServiceUnavailable, "busy", err
-	case err != nil:
+	case errors.Is(err, login.ErrMalformed):
 		p.rejected.Add(1)
 		return challenge, http.StatusBadRequest, "malformed request", fmt.Errorf("%w: %w", ErrRefused, err)
+	case err != nil:
+		l.busy.Add(1)
+		return challenge, http.StatusServiceUnavailable, "busy", err
 	}
-	l.limit.Hold(ip, challenge.FullNonce, time.Now().Add(auth.ScramHandshakeTimeout))
 	return challenge, 0, "", nil
 }
 
 // finish verifies a proof, binding it to this listener's certificate, then
 // the client certificate to the user when configured. On failure, status is
 // the HTTP answer and public the only detail sent.
-func (p *Policy) finish(ip netacl.Client, nonce string, step authStep, cs *tls.ConnectionState) (final auth.ServerFinalMessage, status int, public string, err error) {
+func (p *Policy) finish(ip limit.Key, nonce string, step authStep, cs *tls.ConnectionState) (final auth.ServerFinalMessage, status int, public string, err error) {
 	l := p.listener
-	// A proof for no exchange the client holds, a stray one or one past the
-	// exchange's timeout, costs an attempt as a hello does
-	if !l.limit.Done(ip, nonce) {
-		if !l.limit.Take(ip) {
-			l.throttled.Add(1)
-			return final, http.StatusTooManyRequests, "too many attempts", fmt.Errorf("%w: %s throttled", ErrRefused, ip)
-		}
-		l.limit.Release(ip)
-	}
-	s := l.server.Load()
-	if s == nil {
-		l.busy.Add(1)
-		return final, http.StatusServiceUnavailable, "authentication failed", errors.New("auth: scram server is not running")
-	}
 	var bind auth.ExchangeOption // nil, so unbound, behind proxies
 	if l.cb != nil {
 		bind = auth.WithChannelBinding(l.cb)
 	}
-	final, err = s.ProcessClientFinalMessage(nonce, step.Proof.ClientProof, bind)
-	if err == nil {
+	final, err = l.logins.Finish(ip, auth.ClientFinalRequest{FullNonce: nonce, ClientProof: step.Proof.ClientProof}, bind)
+	switch {
+	case errors.Is(err, login.ErrThrottled):
+		l.throttled.Add(1)
+		return final, http.StatusTooManyRequests, "too many attempts", fmt.Errorf("%w: %s throttled", ErrRefused, ip)
+	case errors.Is(err, login.ErrBusy):
+		l.busy.Add(1)
+		return final, http.StatusServiceUnavailable, "authentication failed", err
+	case err == nil:
 		err = p.bindCertificate(cs, final.Username)
 	}
 	if err != nil {
@@ -560,7 +547,7 @@ func (p *Policy) finish(ip netacl.Client, nonce string, step authStep, cs *tls.C
 		return auth.ServerFinalMessage{}, http.StatusUnauthorized, "authentication failed", fmt.Errorf("%w: %w", ErrRefused, err)
 	}
 	p.allowed.Add(1)
-	l.limit.Refund(ip)
+	l.logins.Refund(ip)
 	return final, 0, "", nil
 }
 
@@ -582,7 +569,7 @@ func (p *Policy) bindCertificate(cs *tls.ConnectionState, username string) error
 // the auth table at once rather than holding a slot for its timeout.
 func (p *Policy) exchangeTCP(a *Admission, cs *tls.ConnectionState) (Identity, []byte, error) {
 	addr, _ := netacl.ParseHost(a.conn.RemoteAddr().String())
-	ip := netacl.Key(addr)
+	ip := limit.Addr(addr)
 	challenge, _, public, err := p.begin(ip, a.Hello.Scram)
 	if err != nil {
 		writeStep(a.conn, authStep{Error: public})
@@ -591,10 +578,7 @@ func (p *Policy) exchangeTCP(a *Admission, cs *tls.ConnectionState) (Identity, [
 	settled := false
 	defer func() {
 		if !settled {
-			p.listener.limit.Done(ip, challenge.FullNonce)
-			if s := p.listener.server.Load(); s != nil {
-				s.Abandon(challenge.FullNonce)
-			}
+			p.listener.logins.Abandon(ip, challenge.FullNonce)
 		}
 	}()
 	if err := writeStep(a.conn, authStep{Challenge: &challenge}); err != nil {
@@ -640,7 +624,7 @@ func (p *Policy) ServeAuth(w http.ResponseWriter, r *http.Request) (Identity, er
 		return Identity{}, err
 	}
 	addr, _ := netacl.ParseHost(client)
-	ip := netacl.Key(addr)
+	ip := limit.Addr(addr)
 	// A cross-origin page cannot send JSON without a preflight nobody answers
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
 		p.rejected.Add(1)

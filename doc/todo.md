@@ -209,13 +209,3 @@ lixenwraith/config holds it to, but a plugin's `config` table passes through
 and the composer's JSON: `max_size_mb = "5"` loads there and is refused as
 `interval_ms = "1000"`. Closes with a file's plugin options taking their TOML
 type alone, specs and JSON converting as now; the choice is whether to.
-
-### A test for `lw auth add-user`'s password minimum
-
-- Priority: P3
-- Status: open to contribution
-- Affected files: `cmd/lw/auth.go`, `cmd/lw/cli_test.go`
-
-`lw auth add-user` refuses a password under `auth.MinPasswordLen` itself, since the
-derivation it calls sets no minimum, and no test holds that check. Closes
-with one test that a shorter password is refused before anything is derived.

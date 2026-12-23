@@ -25,10 +25,10 @@ import (
 
 	"github.com/lixenwraith/logwisp/internal/chain"
 	"github.com/lixenwraith/logwisp/internal/config"
-	"github.com/lixenwraith/logwisp/internal/netacl"
 	"github.com/lixenwraith/logwisp/internal/testutil"
 
 	"github.com/lixenwraith/auth"
+	"github.com/lixenwraith/auth/limit"
 	"golang.org/x/term"
 )
 
@@ -301,7 +301,7 @@ func TestAbandonedExchangeReleasesItsSlot(t *testing.T) {
 		t.Fatalf("abandoned handshake still pending: %v", err)
 	}
 	for i := range limitPending { // a pipe's peer has no address
-		if !l.listener.limit.Take(netacl.Key(netip.Addr{})) {
+		if !l.listener.logins.Limit.Take(limit.Addr(netip.Addr{})) {
 			t.Fatalf("limiter still holds the abandoned exchange: slot %d taken", i)
 		}
 	}
@@ -492,6 +492,39 @@ func TestStrayProofCostsAnAttemptAndClaimsNothing(t *testing.T) {
 	}
 	if statuses[http.StatusUnauthorized] != limitBurst || statuses[http.StatusTooManyRequests] != 1 || l.listener.bindingMismatch.Load() != 0 {
 		t.Fatalf("answers %v, binding mismatches %d", statuses, l.listener.bindingMismatch.Load())
+	}
+}
+
+// A listener that stops, or has not started, is busy, not refusing: both steps
+// answer 503 and count auth_busy, never auth_rejected
+func TestAStoppedListenerIsBusy(t *testing.T) {
+	f := newFixture(t)
+	l := f.listener(t, config.AuthOptions{}, f.serverTLS, config.Listener, HTTP)
+	l.Close()
+	k := limit.Addr(netip.MustParseAddr("192.0.2.1"))
+	_, begun, _, _ := l.begin(k, json.RawMessage(`{"username":"edge-01","client_nonce":"n"}`))
+	_, finished, _, _ := l.finish(k, "n", authStep{Proof: &auth.ClientFinalRequest{FullNonce: "n"}}, nil)
+	if busy, rejected := l.listener.busy.Load(), l.rejected.Load(); begun != http.StatusServiceUnavailable ||
+		finished != http.StatusServiceUnavailable || busy != 2 || rejected != 0 {
+		t.Fatalf("hello %d, proof %d, auth_busy %d, auth_rejected %d", begun, finished, busy, rejected)
+	}
+}
+
+// The /64s of one /48 leave 256 exchanges unfinished between them, a sixteenth
+// of what a listener holds
+func TestA48HoldsASixteenthOfTheExchanges(t *testing.T) {
+	f := newFixture(t)
+	l := f.listener(t, config.AuthOptions{}, f.serverTLS, config.Listener, HTTP)
+	const share = auth.ScramMaxHandshakes / 16
+	admitted := 0
+	for i := range share + limitPending {
+		k := limit.Addr(netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 7: byte(i / limitPending), 15: 1}))
+		if _, _, _, err := l.begin(k, json.RawMessage(`{"username":"edge-01","client_nonce":"n"}`)); err == nil {
+			admitted++
+		}
+	}
+	if admitted != share {
+		t.Fatalf("%d exchanges of one /48 are open, want %d", admitted, share)
 	}
 }
 

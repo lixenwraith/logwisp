@@ -153,6 +153,25 @@ func TestAddUserRefusesADanglingLink(t *testing.T) {
 	}
 }
 
+// A password under auth's minimum is refused, for a user beside others too: the
+// derivation that shares their profile sets no minimum of its own
+func TestAddUserRefusesAShortPassword(t *testing.T) {
+	dir := t.TempDir()
+	creds, pass := filepath.Join(dir, "users.toml"), filepath.Join(dir, "edge-01.pass")
+	if err := os.WriteFile(pass, []byte("1234567\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeCredentials(t, creds, "edge-02")
+	code, _, stderr := runAuthTest(t, "add-user", "-credentials", creds, "-user", "edge-01", "-password-file", pass)
+	kept, err := authz.LoadCredentials(creds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || len(kept.Users) != 1 || !strings.Contains(stderr, "is shorter than 8 bytes") {
+		t.Fatalf("exit %d, %d users in the file; stderr: %s", code, len(kept.Users), stderr)
+	}
+}
+
 // Nothing is written where every user can write: a file another user made
 // there would be theirs, the generated password in it, and a link theirs to aim
 func TestAddUserRefusesADirectoryEveryUserCanWrite(t *testing.T) {
