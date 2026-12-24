@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lixenwraith/logwisp/internal/core"
 	"github.com/lixenwraith/logwisp/internal/source"
@@ -664,70 +665,108 @@ func (w *fileWatcher) parseLine(line string) core.LogEntry {
 // kept here. The keys are read first: zap, slog and logrus lines carry others
 // and cost no decode.
 func (w *fileWatcher) parseJSON(line string) (core.LogEntry, bool) {
-	if !envelopeKeys(line) {
+	vals, ok := envelope(line)
+	if !ok {
 		return core.LogEntry{}, false
 	}
-	var env struct {
-		Time   json.RawMessage `json:"time"`
-		Level  string          `json:"level"`
-		Msg    string          `json:"msg"`
-		Fields json.RawMessage `json:"fields"`
+	entry := core.LogEntry{Time: time.Now(), Source: w.name}
+	// Strings without an escape are the line's own bytes, and fields are
+	// kept as written once they are valid: no decode. Any other line is
+	// decoded whole, which also refuses what the reading of its keys passed.
+	ts, plainTime := plainString(vals[0])
+	level, plainLevel := plainString(vals[1])
+	msg, plainMsg := plainString(vals[2])
+	var fields json.RawMessage
+	if vals[3] != "" {
+		fields = json.RawMessage(vals[3])
 	}
-	if json.Unmarshal([]byte(line), &env) != nil {
-		return core.LogEntry{}, false
-	}
-	entry := core.LogEntry{Time: time.Now(), Source: w.name, Level: env.Level, Message: env.Msg, Fields: env.Fields}
-	var ts string
-	if env.Time != nil && json.Unmarshal(env.Time, &ts) == nil {
-		// A zero time would mark an event without its entry, which a chain
-		// sink rebuilds from the payload
-		if t, err := time.Parse(time.RFC3339Nano, ts); err == nil && !t.IsZero() {
-			entry.Time = t
+	if plainTime && plainLevel && plainMsg && (fields == nil || json.Valid(fields)) {
+		entry.Level, entry.Message, entry.Fields = level, msg, fields
+	} else {
+		var env struct {
+			Time   json.RawMessage `json:"time"`
+			Level  string          `json:"level"`
+			Msg    string          `json:"msg"`
+			Fields json.RawMessage `json:"fields"`
+		}
+		if json.Unmarshal([]byte(line), &env) != nil {
+			return core.LogEntry{}, false
+		}
+		entry.Level, entry.Message, entry.Fields = env.Level, env.Msg, env.Fields
+		if ts = ""; env.Time != nil {
+			_ = json.Unmarshal(env.Time, &ts) // a time that is no string is none
 		}
 	}
+	// A zero time would mark an event without its entry, which a chain sink
+	// rebuilds from the payload
+	if t, err := time.Parse(time.RFC3339Nano, ts); err == nil && !t.IsZero() {
+		entry.Time = t
+	}
 	return entry, true
+}
+
+// plainString is the text of a JSON string that holds it as it is, with no
+// escape, control byte or invalid UTF-8; an absent value is the empty string
+func plainString(v string) (string, bool) {
+	if v == "" {
+		return "", true
+	}
+	if len(v) < 2 || v[0] != '"' {
+		return "", false
+	}
+	v = v[1 : len(v)-1]
+	ascii := true
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c < ' ' || c == '\\' {
+			return "", false
+		}
+		ascii = ascii && c < utf8.RuneSelf
+	}
+	return v, ascii || utf8.ValidString(v)
 }
 
 // envelopeNames are the keys parseJSON keeps
 var envelopeNames = [...]string{"time", "level", "msg", "fields"}
 
-// envelopeKeys reports whether line is an object of envelopeNames alone, each
-// at most once. It reads valid JSON exactly; whatever else it passes, the
-// decode refuses.
-func envelopeKeys(line string) bool {
+// envelope gives the value of each of envelopeNames as line writes it, "" for
+// one it lacks, when line is an object of those keys alone, each at most
+// once, with nothing after it. It reads valid JSON exactly; a line that is
+// not may pass, with values that are not either.
+func envelope(line string) (vals [len(envelopeNames)]string, ok bool) {
 	if len(line) == 0 || line[0] != '{' {
-		return false
+		return vals, false
 	}
-	var seen [len(envelopeNames)]bool
 	for i := 1; ; i++ { // i++ steps past each comma
 		if i = jsonSpace(line, i); i >= len(line) || line[i] != '"' {
-			return false // {} too, an envelope of nothing
+			return vals, false // {} too, an envelope of nothing
 		}
 		end := jsonValueEnd(line, i)
 		if end < 0 {
-			return false
+			return vals, false
 		}
 		name := line[i+1 : end-1]
 		if strings.IndexByte(name, '\\') >= 0 {
 			var unquoted string
 			if json.Unmarshal([]byte(line[i:end]), &unquoted) != nil {
-				return false
+				return vals, false
 			}
 			name = unquoted
 		}
 		k := slices.Index(envelopeNames[:], name)
-		if k < 0 || seen[k] {
-			return false
+		if k < 0 || vals[k] != "" {
+			return vals, false
 		}
-		seen[k] = true
 		if i = jsonSpace(line, end); i >= len(line) || line[i] != ':' {
-			return false
+			return vals, false
 		}
-		if i = jsonValueEnd(line, jsonSpace(line, i+1)); i < 0 {
-			return false
+		start := jsonSpace(line, i+1)
+		if i = jsonValueEnd(line, start); i < 0 {
+			return vals, false
 		}
+		vals[k] = line[start:i]
 		if i = jsonSpace(line, i); i >= len(line) || line[i] != ',' {
-			return i < len(line) && line[i] == '}'
+			return vals, i < len(line) && line[i] == '}' && jsonSpace(line, i+1) == len(line)
 		}
 	}
 }

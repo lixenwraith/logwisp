@@ -781,6 +781,9 @@ func FuzzJSONLineReadsAsTheMapDecodeDid(f *testing.F) {
 		`{"msg":"a\"b\\","fields":null}`, `{"fields":1}`, `{"fields":[]}`, `{"level":null}`, `{"time":{"a":1}}`,
 		`{"m\u0073g":"x"}`, `{"msg":"x"}  `, `{"msg":"x"} {}`, `{"msg":"\ud800"}`, "{\"msg\":\"\xff\"}",
 		`{"fields":1e999}`, `{"msg":"a","msg":"b"}`, `{ "msg" : "x" , "level" : "W" }`, `{"msg":}`, `{"msg"`,
+		// strings taken as written, or decoded for an escape, a control byte or invalid UTF-8
+		`{"msg":"café","level":"é"}`, "{\"msg\":\"a\tb\"}", `{"time":"2026-11-13T10:00:00Z","msg":"caf\u00e9"}`,
+		"{\"level\":\"\xc3\"}", `{"msg":"m","fields":{"a":01}}`, `{"msg":"m","fields":{"a":1}}x`, `{"time":5,"msg":"m"}`,
 	} {
 		f.Add(line)
 	}

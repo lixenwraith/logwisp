@@ -394,12 +394,14 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
   lw --color always                        4.00      3.07
   file source, raw, null sink              3.03      1.06
   file source, txt, null sink              3.42      1.56
-  file source, envelope lines, json       11.8       9.3
+  file source, envelope lines, json       11.9       7.3
   tcp sink, eight clients                  4.84      2.36
   ```
 
   The tcp sink's resident memory in that run fell from 53 to 19 MiB. A line
-  costs two allocations as before, its text and its payload. A burst past a
+  costs two allocations as before, its text and its payload. An envelope
+  line whose strings hold no escape is no longer decoded, which is 2 of the
+  4.6 s its row gained, and 22 allocations a line where there were 26. A burst past a
   queue is handed on as fast as it is read, so a queue it outruns can lose
   more of it than before: a `tcp_chain` sink fed 2000 lines every 100 ms
   with the default `buffer_size` delivered 86% where v0.47.3 delivered 92%.
