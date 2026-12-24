@@ -11,8 +11,9 @@ type Source interface {
 	// Capabilities returns a slice of supported Source capabilities
 	Capabilities() []core.Capability
 
-	// Subscribe returns a channel that receives log entries from the source
-	Subscribe() <-chan core.LogEntry
+	// Subscribe returns a queue the source publishes its entries to, a
+	// batch at a time, and closes when it has no more
+	Subscribe() *core.Queue[core.LogEntry]
 
 	// Start begins reading from the source
 	Start() error

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,7 +60,7 @@ type HTTPSink struct {
 	server *http.Server
 
 	// Application
-	input    chan core.TransportEvent
+	input    *core.Queue[core.TransportEvent]
 	logger   *log.Logger
 	refusals *netacl.Reporter
 
@@ -103,7 +104,7 @@ type HTTPSink struct {
 
 // sseClient is a registered stream consumer with a bounded send queue
 type sseClient struct {
-	send      chan []byte
+	send      *core.Queue[[]byte]
 	sessionID string
 	rc        *http.ResponseController // eviction cuts a write a stalled peer blocks
 }
@@ -151,7 +152,7 @@ func NewHTTPSinkPlugin(
 		config:       opts,
 		addr:         net.JoinHostPort(opts.Host, strconv.FormatInt(opts.Port, 10)),
 		network:      network,
-		input:        make(chan core.TransportEvent, opts.BufferSize),
+		input:        core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		done:         make(chan struct{}),
 		flush:        make(chan struct{}),
 		flushed:      make(chan struct{}),
@@ -201,8 +202,8 @@ func (h *HTTPSink) Capabilities() []core.Capability {
 	return caps
 }
 
-// Input returns the channel for sending transport events
-func (h *HTTPSink) Input() chan<- core.TransportEvent {
+// Input returns the queue transport events are offered to
+func (h *HTTPSink) Input() *core.Queue[core.TransportEvent] {
 	return h.input
 }
 
@@ -332,7 +333,7 @@ func (h *HTTPSink) shutdown() {
 	})
 }
 
-// removeClient unregisters a client; the first caller closes the send channel.
+// removeClient unregisters a client; the first caller closes the send queue.
 // Broker (stale-session eviction) and stream handler (disconnect) may race here
 // safely. The session is the handler's, released when it returns.
 func (h *HTTPSink) removeClient(id uint64) {
@@ -344,7 +345,7 @@ func (h *HTTPSink) removeClient(id uint64) {
 	}
 	h.clientsMu.Unlock()
 	if ok {
-		close(c.send)
+		c.send.Close()
 	}
 }
 
@@ -354,6 +355,8 @@ func (h *HTTPSink) removeClient(id uint64) {
 // and on context cancellation.
 func (h *HTTPSink) brokerLoop() {
 	defer h.wg.Done()
+	var events []core.TransportEvent
+	var payloads [][]byte
 	for {
 		select {
 		case <-h.flush: // first: a select with both ready picks at random
@@ -365,35 +368,46 @@ func (h *HTTPSink) brokerLoop() {
 		case <-h.flush:
 			h.flushInput()
 			return
-		case event := <-h.input:
+		case <-h.input.Ready():
+			events, _ = h.input.Take(events[:0], core.BatchEntries)
+			payloads = payloads[:0]
+			for i := range events {
+				payloads = append(payloads, events[i].Payload)
+			}
+			clear(events)
+			if len(payloads) == 0 {
+				continue
+			}
 			h.lastProcessed.Store(time.Now())
 
 			var stale []uint64
 			h.clientsMu.Lock()
-			h.totalProcessed.Add(1) // under the lock, so a new stream knows what it missed
-			if n := int(h.config.ReplayLines); len(h.replay) < n {
-				h.replay = append(h.replay, event.Payload)
-			} else if n > 0 {
-				h.replay[h.replayNext] = event.Payload
-				h.replayNext = (h.replayNext + 1) % n
-			}
-			for id, c := range h.clients {
-				select {
-				case c.send <- event.Payload:
-				default:
-					// Only a stalled reader lets its session expire, and its
-					// queue fills. Without write_timeout_ms its write holds the
-					// handler and slot for good; registered, the handler has
-					// not returned, so its controller is still its own.
-					if _, exists := h.proxy.GetSession(c.sessionID); !exists {
-						_ = c.rc.SetWriteDeadline(time.Now())
-						stale = append(stale, id)
-						continue
-					}
-					h.droppedWrites.Add(1)
+			h.totalProcessed.Add(uint64(len(payloads))) // under the lock, so a new stream knows what it missed
+			for _, payload := range payloads {
+				if n := int(h.config.ReplayLines); len(h.replay) < n {
+					h.replay = append(h.replay, payload)
+				} else if n > 0 {
+					h.replay[h.replayNext] = payload
+					h.replayNext = (h.replayNext + 1) % n
 				}
 			}
+			for id, c := range h.clients {
+				if c.send.Offer(payloads...) {
+					continue
+				}
+				// Only a stalled reader lets its session expire, and its
+				// queue fills. Without write_timeout_ms its write holds the
+				// handler and slot for good; registered, the handler has
+				// not returned, so its controller is still its own.
+				if _, exists := h.proxy.GetSession(c.sessionID); !exists {
+					_ = c.rc.SetWriteDeadline(time.Now())
+					stale = append(stale, id)
+					continue
+				}
+				h.droppedWrites.Add(uint64(len(payloads)))
+			}
 			h.clientsMu.Unlock()
+			clear(payloads)
 
 			for _, id := range stale {
 				h.removeClient(id)
@@ -442,7 +456,7 @@ func (h *HTTPSink) handleStream(w http.ResponseWriter, r *http.Request) {
 	sess := h.proxy.CreateSession(remote, meta)
 
 	c := &sseClient{
-		send:      make(chan []byte, h.config.ClientBufferSize),
+		send:      core.NewQueue[[]byte](int(h.config.ClientBufferSize)),
 		sessionID: sess.ID,
 		rc:        rc,
 	}
@@ -487,24 +501,18 @@ func (h *HTTPSink) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// send frames payload and all q holds behind it, a batch a flush, each
-	// under its own write deadline unless armed is false (the flush's one)
+	// send frames the payloads, a batch a flush, each under its own write
+	// deadline unless armed is false (the flush's one)
 	var buf []byte
-	send := func(payload []byte, q <-chan []byte, armed bool) bool {
-		for more := true; more; {
-			buf, _, payload, more = sink.Batch(buf, payload, q, appendSSE)
+	send := func(payloads [][]byte, armed bool) (ok bool) {
+		buf, ok = sink.Batches(buf, payloads, appendSSE, func(batch []byte, _ int) bool {
 			if armed {
 				h.armWrite(rc)
 			}
-			if _, err := w.Write(buf); err != nil || rc.Flush() != nil {
-				return false
-			}
-			if !more && len(q) > 0 {
-				payload, more = <-q, true
-			}
-		}
-		buf = sink.Kept(buf)
-		return true
+			_, err := w.Write(batch)
+			return err == nil && rc.Flush() == nil
+		})
+		return ok
 	}
 
 	// Registered only now: a client the broker can queue into before its reader
@@ -514,7 +522,7 @@ func (h *HTTPSink) handleStream(w http.ResponseWriter, r *http.Request) {
 	h.clientsMu.Lock()
 	h.clients[id] = c
 	h.clientsPeak = max(h.clientsPeak, len(h.clients))
-	backlog := sink.Queue(h.replay[h.replayNext:], h.replay[:h.replayNext])
+	backlog := slices.Concat(h.replay[h.replayNext:], h.replay[:h.replayNext])
 	missed := h.totalProcessed.Load() - uint64(len(h.replay))
 	h.clientsMu.Unlock()
 	h.armWrite(rc)
@@ -523,7 +531,7 @@ func (h *HTTPSink) handleStream(w http.ResponseWriter, r *http.Request) {
 		if rc.Flush() != nil {
 			return
 		}
-	} else if !send(<-backlog, backlog, true) {
+	} else if !send(backlog, true) {
 		return
 	}
 
@@ -534,13 +542,16 @@ func (h *HTTPSink) handleStream(w http.ResponseWriter, r *http.Request) {
 	defer idle.Stop()
 
 	clientGone := r.Context().Done()
+	var payloads [][]byte
 	for {
 		select {
-		case payload, ok := <-c.send:
-			if !ok {
-				return // broker evicted (stale session)
-			}
-			if !send(payload, c.send, true) {
+		case <-c.send.Ready():
+			var more bool
+			// All that is queued, so the queue has its room back for a burst
+			payloads, more = c.send.Take(payloads[:0], 0)
+			ok := send(payloads, true)
+			clear(payloads)
+			if !ok || !more { // a write failed, or the broker evicted (stale session)
 				return
 			}
 		case <-idle.C:
@@ -558,12 +569,7 @@ func (h *HTTPSink) handleStream(w http.ResponseWriter, r *http.Request) {
 			// Nothing more will be queued: write the queue and the tail, then
 			// say why the stream ends
 			_ = rc.SetWriteDeadline(h.flushBy)
-			if len(c.send) > 0 {
-				if payload, ok := <-c.send; !ok || !send(payload, c.send, false) {
-					return
-				}
-			}
-			if tail := sink.Queue(h.tail); len(tail) > 0 && !send(<-tail, tail, false) {
+			if queued, _ := c.send.Take(nil, 0); !send(queued, false) || !send(h.tail, false) {
 				return
 			}
 			fmt.Fprintf(w, "event: disconnect\ndata: {\"reason\":\"server_shutdown\"}\n\n")

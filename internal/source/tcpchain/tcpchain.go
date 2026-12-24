@@ -39,7 +39,7 @@ type TCPChainSource struct {
 	config  *config.TCPChainSourceOptions
 	network string
 
-	subscribers []chan core.LogEntry
+	subscribers []*core.Queue[core.LogEntry]
 	listener    net.Listener
 	conns       map[net.Conn]struct{}
 	logger      *log.Logger
@@ -97,17 +97,16 @@ func NewTCPChainSourcePlugin(
 	}
 
 	s := &TCPChainSource{
-		id:          id,
-		proxy:       proxy,
-		config:      opts,
-		network:     network,
-		subscribers: make([]chan core.LogEntry, 0),
-		conns:       make(map[net.Conn]struct{}),
-		logger:      logger,
-		refusals:    refusals,
-		tlsConfig:   tlsCfg,
-		auth:        authPolicy,
-		acl:         aclPolicy,
+		id:        id,
+		proxy:     proxy,
+		config:    opts,
+		network:   network,
+		conns:     make(map[net.Conn]struct{}),
+		logger:    logger,
+		refusals:  refusals,
+		tlsConfig: tlsCfg,
+		auth:      authPolicy,
+		acl:       aclPolicy,
 	}
 
 	logger.Info("msg", "TCP chain source initialized",
@@ -137,13 +136,13 @@ func (s *TCPChainSource) Capabilities() []core.Capability {
 	return caps
 }
 
-// Subscribe returns a channel for receiving log entries
-func (s *TCPChainSource) Subscribe() <-chan core.LogEntry {
+// Subscribe returns a queue the source publishes its entries to
+func (s *TCPChainSource) Subscribe() *core.Queue[core.LogEntry] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ch := make(chan core.LogEntry, s.config.BufferSize)
-	s.subscribers = append(s.subscribers, ch)
-	return ch
+	q := core.NewQueue[core.LogEntry](int(s.config.BufferSize))
+	s.subscribers = append(s.subscribers, q)
+	return q
 }
 
 // Start binds the listener and begins accepting connections
@@ -177,7 +176,7 @@ func (s *TCPChainSource) Start() error {
 	return nil
 }
 
-// Stop closes the listener, all connections, and subscriber channels
+// Stop closes the listener, all connections, and subscriber queues
 func (s *TCPChainSource) Stop() {
 	if s.cancel != nil {
 		s.cancel()
@@ -196,8 +195,8 @@ func (s *TCPChainSource) Stop() {
 	s.auth.Close()
 
 	s.mu.Lock()
-	for _, ch := range s.subscribers {
-		close(ch)
+	for _, q := range s.subscribers {
+		q.Close()
 	}
 	s.mu.Unlock()
 
@@ -370,10 +369,21 @@ func (s *TCPChainSource) handleConn(conn net.Conn) {
 		"node", connNode,
 		"auth_identity", ident.Name)
 
-	// The deadline and the session's activity go per read, not per line: a
-	// burst costs one of each, and a link idles only while nothing arrives
+	// The deadline, the session's activity and the hand-over go per read, not
+	// per line: a burst costs one of each, a link idles only while nothing
+	// arrives, and the lines of a read are published before the next is awaited
+	var batch []core.LogEntry
+	flush := func() {
+		if len(batch) > 0 {
+			s.publish(batch)
+			clear(batch)
+			batch = batch[:0]
+		}
+	}
+	defer flush()
 	idle := time.Duration(s.config.ReadTimeoutMS) * time.Millisecond
 	scanner := bufio.NewScanner(readFunc(func(p []byte) (int, error) {
+		flush()
 		if idle > 0 {
 			conn.SetReadDeadline(time.Now().Add(idle))
 		}
@@ -408,7 +418,9 @@ func (s *TCPChainSource) handleConn(conn net.Conn) {
 				"error", err)
 			continue
 		}
-		s.publish(entry)
+		if batch = append(batch, entry); len(batch) == core.BatchEntries {
+			flush()
+		}
 	}
 }
 
@@ -421,24 +433,17 @@ func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 // link, TCP carries the wait back to the sink, which holds its line, and the
 // edge counts what it cannot hold. Stop waits for the links before it closes
 // the subscriptions, so no send outlives them.
-func (s *TCPChainSource) publish(entry core.LogEntry) {
+func (s *TCPChainSource) publish(entries []core.LogEntry) {
 	s.mu.RLock()
 	subscribers := s.subscribers
 	s.mu.RUnlock()
 
-	s.totalEntries.Add(1)
-	s.lastEntryTime.Store(entry.Time)
+	s.totalEntries.Add(uint64(len(entries)))
+	s.lastEntryTime.Store(entries[len(entries)-1].Time)
 
-	for _, ch := range subscribers {
-		select {
-		case ch <- entry: // first: a select with both ready picks at random
-			continue
-		default:
-		}
-		select {
-		case ch <- entry:
-		case <-s.ctx.Done():
-			s.droppedEntries.Add(1)
+	for _, q := range subscribers {
+		if !q.Put(s.ctx.Done(), entries...) {
+			s.droppedEntries.Add(uint64(len(entries)))
 		}
 	}
 }

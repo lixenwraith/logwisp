@@ -442,7 +442,7 @@ func TestStopWritesQueuedEventsToReadingStreams(t *testing.T) {
 	httpSink.clientsMu.Lock()
 	padding := strings.Repeat("x", 8192)
 	for i := range n {
-		httpSink.Input() <- core.TransportEvent{Payload: fmt.Appendf(nil, "line %d %s\n", i, padding)}
+		httpSink.Input().Put(nil, core.TransportEvent{Payload: fmt.Appendf(nil, "line %d %s\n", i, padding)})
 	}
 	stopped := make(chan time.Duration)
 	go func() {
@@ -473,7 +473,7 @@ func TestLateStreamGetsTheBacklog(t *testing.T) {
 		}
 	}
 	for i := range 3 {
-		httpSink.Input() <- core.TransportEvent{Payload: fmt.Appendf(nil, "line %d\n", i)}
+		httpSink.Input().Put(nil, core.TransportEvent{Payload: fmt.Appendf(nil, "line %d\n", i)})
 	}
 	until(func() bool { return httpSink.totalProcessed.Load() == 3 })
 	resp, err := client.Get(baseURL + "/stream")
@@ -489,7 +489,7 @@ func TestLateStreamGetsTheBacklog(t *testing.T) {
 	if scanner.Scan(); scanner.Text() != `data: {"replayed":2,"missed":1}` {
 		t.Fatalf("backlog event %q", scanner.Text())
 	}
-	httpSink.Input() <- core.TransportEvent{Payload: []byte("line 3\n")}
+	httpSink.Input().Put(nil, core.TransportEvent{Payload: []byte("line 3\n")})
 	var got []string
 	for len(got) < 3 && scanner.Scan() {
 		if line, ok := strings.CutPrefix(scanner.Text(), "data: "); ok {
@@ -580,7 +580,7 @@ func TestSlowAndIdleConnectionsCloseButStreamsDoNot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.Input() <- core.TransportEvent{Payload: []byte("past both bounds\n")}
+	h.Input().Put(nil, core.TransportEvent{Payload: []byte("past both bounds\n")})
 	for scanner := bufio.NewScanner(resp.Body); scanner.Scan(); {
 		if scanner.Text() == "data: past both bounds" {
 			return
@@ -610,12 +610,12 @@ func TestStalledStreamIsEndedByItsEviction(t *testing.T) {
 	}
 	padding := strings.Repeat("x", 8192)
 	for range 4000 { // 32 MiB, more than the socket buffers hold: the handler blocks
-		h.Input() <- core.TransportEvent{Payload: []byte(padding + "\n")}
+		h.Input().Put(nil, core.TransportEvent{Payload: []byte(padding + "\n")})
 	}
 	for _, s := range manager.GetActiveSessions() {
 		manager.RemoveSession(s.ID) // as idle expiry does
 	}
-	h.Input() <- core.TransportEvent{Payload: []byte("evicts\n")}
+	h.Input().Put(nil, core.TransportEvent{Payload: []byte("evicts\n")})
 	for deadline := time.Now().Add(2 * time.Second); h.activeClients.Load() != 0; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("an evicted stream still holds its slot")

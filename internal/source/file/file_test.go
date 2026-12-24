@@ -55,7 +55,7 @@ func TestFileSourceSkipsItsOwnOutput(t *testing.T) {
 }
 
 // A full pipeline slows the reading instead of losing lines: a file read from
-// its start, past what the subscriber channel holds, arrives whole and in order
+// its start, past what the subscriber queue holds, arrives whole and in order
 func TestAFullPipelineSlowsTheReadingInsteadOfLosingLines(t *testing.T) {
 	const n = 3000
 	dir := t.TempDir()
@@ -75,14 +75,15 @@ func TestAFullPipelineSlowsTheReadingInsteadOfLosingLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(src.Stop)
-	for deadline := time.Now().Add(2 * time.Second); src.GetStats().TotalEntries <= uint64(cap(entries)); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(2 * time.Second); src.GetStats().TotalEntries <= uint64(entries.Limit()); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("the file was not read past a full channel")
+			t.Fatal("the file was not read past a full queue")
 		}
 	}
+	arrived := testutil.Each(t, entries)
 	for i := range n {
 		select {
-		case e := <-entries:
+		case e := <-arrived:
 			if want := fmt.Sprintf("line %d", i); e.Message != want {
 				t.Fatalf("entry %d is %q, want %q", i, e.Message, want)
 			}
@@ -131,7 +132,7 @@ func TestUnreadableFileIsLoggedOnceAndWaitedFor(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.log")
 	block := func() error { return errors.Join(os.RemoveAll(path), os.Mkdir(path, 0o700)) } // no file to follow
 	read := make(chan string, 10)
-	w := newFileWatcher(dirOf(t, path), path, true, true, func(e core.LogEntry) { read <- e.Message }, logger)
+	w := newFileWatcher(dirOf(t, path), path, true, true, each(func(e core.LogEntry) { read <- e.Message }), logger)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error)
 	if err := block(); err != nil {
@@ -180,7 +181,7 @@ func TestFIFOUnderThePatternIsNotWaitedOn(t *testing.T) {
 	done := make(chan error)
 	go func() {
 		source.readPosition(fifo)
-		w := newFileWatcher(&source.dir, fifo, true, false, func(core.LogEntry) {}, log.NewLogger())
+		w := newFileWatcher(&source.dir, fifo, true, false, func([]core.LogEntry) {}, log.NewLogger())
 		done <- w.initPosition()
 	}()
 	select {
@@ -252,7 +253,7 @@ func TestLinkIsFollowedOnlyWithinTheDirectory(t *testing.T) {
 func TestStoppedWatcherReturnsNormally(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	testutil.WriteFile(t, path, "")
-	watcher := newFileWatcher(dirOf(t, path), path, true, true, func(_ core.LogEntry) {}, nil)
+	watcher := newFileWatcher(dirOf(t, path), path, true, true, func([]core.LogEntry) {}, nil)
 	watcher.stop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -289,7 +290,7 @@ func TestLongLineContinuesInTheNextEntry(t *testing.T) {
 	long := strings.Repeat("x", core.MaxLogEntryBytes+10)
 	testutil.WriteFile(t, path, "first\n"+long+"\nafter\n")
 	var got []string
-	w := newFileWatcher(dirOf(t, path), path, true, true, func(e core.LogEntry) { got = append(got, e.Message) }, log.NewLogger())
+	w := newFileWatcher(dirOf(t, path), path, true, true, each(func(e core.LogEntry) { got = append(got, e.Message) }), log.NewLogger())
 	for range 2 {
 		if err := w.checkFile(); err != nil {
 			t.Fatal(err)
@@ -364,12 +365,21 @@ func appendFile(t *testing.T, path, text string) {
 	}
 }
 
+// each is a watcher's callback that gives fn the entries of a batch in turn
+func each(fn func(core.LogEntry)) func([]core.LogEntry) {
+	return func(entries []core.LogEntry) {
+		for _, e := range entries {
+			fn(e)
+		}
+	}
+}
+
 // tailFrom starts a watcher at the file's end; each call of the check it
 // returns polls once and gives the messages read
 func tailFrom(t *testing.T, path string) func() []string {
 	t.Helper()
 	var got []string
-	w := newFileWatcher(dirOf(t, path), path, true, false, func(e core.LogEntry) { got = append(got, e.Message) }, log.NewLogger())
+	w := newFileWatcher(dirOf(t, path), path, true, false, each(func(e core.LogEntry) { got = append(got, e.Message) }), log.NewLogger())
 	if err := w.initPosition(); err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +547,7 @@ func TestReadToAnswersOnlyForFilesRead(t *testing.T) {
 	}
 	text := lines(14, 0, 20)
 	testutil.WriteFile(t, path, text)
-	w := newFileWatcher(dirOf(t, path), path, true, false, func(core.LogEntry) {}, log.NewLogger())
+	w := newFileWatcher(dirOf(t, path), path, true, false, func([]core.LogEntry) {}, log.NewLogger())
 	if err := w.initPosition(); err != nil {
 		t.Fatal(err)
 	}
@@ -590,7 +600,7 @@ func TestShiftedArchiveResumesWhereItWasRead(t *testing.T) {
 			source.dir.Store(dirOf(t, paths[0]).Load())
 			watchers := make([]*fileWatcher, 2)
 			for i := range watchers {
-				w := newFileWatcher(&source.dir, paths[i], true, false, func(e core.LogEntry) { got = append(got, e.Message) }, log.NewLogger())
+				w := newFileWatcher(&source.dir, paths[i], true, false, each(func(e core.LogEntry) { got = append(got, e.Message) }), log.NewLogger())
 				w.others = source.othersOf(w)
 				if err := w.initPosition(); err != nil {
 					t.Fatal(err)
@@ -677,7 +687,7 @@ func TestHoleIsWalkedABoundedPartACheck(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "app.log")
 	testutil.WriteFile(t, path, "first\n")
 	var got []string
-	w := newFileWatcher(dirOf(t, path), path, true, true, func(e core.LogEntry) { got = append(got, e.Message) }, log.NewLogger())
+	w := newFileWatcher(dirOf(t, path), path, true, true, each(func(e core.LogEntry) { got = append(got, e.Message) }), log.NewLogger())
 	if err := w.checkFile(); err != nil {
 		t.Fatal(err)
 	}
@@ -722,7 +732,7 @@ func TestHoleIsWalkedABoundedPartACheck(t *testing.T) {
 // A time that is not RFC 3339, or is zero, gives way to the time read: a zero
 // time marks an event without its entry.
 func TestJSONLineIsAnEntryOnlyWhenNothingIsLost(t *testing.T) {
-	w := &fileWatcher{directory: "/var/log/app"}
+	w := &fileWatcher{name: "app"}
 	stamp := time.Date(2026, 11, 13, 10, 0, 0, 123e6, time.UTC)
 	for _, c := range []struct {
 		line string
@@ -768,7 +778,7 @@ func FuzzJSONLineReadsAsTheMapDecodeDid(f *testing.F) {
 	} {
 		f.Add(line)
 	}
-	w := &fileWatcher{directory: "/var/log/app"}
+	w := &fileWatcher{name: "app"}
 	f.Fuzz(func(t *testing.T, line string) {
 		got, ok := w.parseJSON(line)
 		want, wantOK := mapEnvelope(line)

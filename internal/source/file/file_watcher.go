@@ -59,7 +59,8 @@ type fileWatcher struct {
 	directory    string                   // the file's path, for logs and stats
 	dir          *atomic.Pointer[os.Root] // the source's directory, which the file opens in
 	name         string                   // the file's name in it
-	callback     func(core.LogEntry)
+	callback     func([]core.LogEntry)    // takes the entries of a read, core.BatchEntries at most
+	batch        []core.LogEntry          // those read and not yet handed over; watch's
 	raw          bool
 	position     int64
 	size         int64
@@ -88,7 +89,7 @@ type fileWatcher struct {
 
 // newFileWatcher creates a new watcher for the file at path in dir.
 // A start position of 0 reads an existing file whole; -1 seeks to its end.
-func newFileWatcher(dir *atomic.Pointer[os.Root], directory string, raw, fromStart bool, callback func(core.LogEntry), logger *log.Logger) *fileWatcher {
+func newFileWatcher(dir *atomic.Pointer[os.Root], directory string, raw, fromStart bool, callback func([]core.LogEntry), logger *log.Logger) *fileWatcher {
 	position := int64(-1)
 	if fromStart {
 		position = 0
@@ -333,11 +334,24 @@ func (w *fileWatcher) read(file *os.File, size int64, left, flush bool) (bool, e
 		entry := w.parseLine(line)
 		entry.RawSize = int64(len(line))
 
-		w.callback(entry)
-		w.entriesRead.Add(1)
-		w.lastReadTime.Store(time.Now())
+		if w.batch = append(w.batch, entry); len(w.batch) == core.BatchEntries {
+			w.send()
+		}
 	}
+	w.send()
 	return true, scanner.Err()
+}
+
+// send hands over the entries read
+func (w *fileWatcher) send() {
+	if len(w.batch) == 0 {
+		return
+	}
+	w.callback(w.batch)
+	w.entriesRead.Add(uint64(len(w.batch)))
+	w.lastReadTime.Store(time.Now())
+	clear(w.batch) // the lines are the subscribers' now
+	w.batch = w.batch[:0]
 }
 
 // rotated counts a rotation and says so, in lw's log and to the pipeline
@@ -347,12 +361,12 @@ func (w *fileWatcher) rotated() {
 	seq := w.rotationSeq
 	w.mu.Unlock()
 
-	w.callback(core.LogEntry{
+	w.callback([]core.LogEntry{{
 		Time:    time.Now(),
-		Source:  filepath.Base(w.directory),
+		Source:  w.name,
 		Level:   "INFO",
 		Message: fmt.Sprintf("Log rotation detected (#%d): the file starts anew", seq),
-	})
+	}})
 	w.logger.Info("msg", "Log rotation detected",
 		"component", "file_watcher",
 		"directory", w.directory,
@@ -598,7 +612,7 @@ func (w *fileWatcher) parseLine(line string) core.LogEntry {
 	if w.raw {
 		return core.LogEntry{
 			Time:    time.Now(),
-			Source:  filepath.Base(w.directory),
+			Source:  w.name,
 			Level:   source.ExtractLogLevel(line),
 			Message: line,
 		}
@@ -610,7 +624,7 @@ func (w *fileWatcher) parseLine(line string) core.LogEntry {
 
 	return core.LogEntry{
 		Time:    time.Now(),
-		Source:  filepath.Base(w.directory),
+		Source:  w.name,
 		Level:   source.ExtractLogLevel(line),
 		Message: line,
 	}
@@ -634,7 +648,7 @@ func (w *fileWatcher) parseJSON(line string) (core.LogEntry, bool) {
 	if json.Unmarshal([]byte(line), &env) != nil {
 		return core.LogEntry{}, false
 	}
-	entry := core.LogEntry{Time: time.Now(), Source: filepath.Base(w.directory), Level: env.Level, Message: env.Msg, Fields: env.Fields}
+	entry := core.LogEntry{Time: time.Now(), Source: w.name, Level: env.Level, Message: env.Msg, Fields: env.Fields}
 	var ts string
 	if env.Time != nil && json.Unmarshal(env.Time, &ts) == nil {
 		// A zero time would mark an event without its entry, which a chain

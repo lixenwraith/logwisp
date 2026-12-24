@@ -65,7 +65,7 @@ type FileSource struct {
 	dirInfo os.FileInfo
 
 	// Application
-	subscribers []chan core.LogEntry
+	subscribers []*core.Queue[core.LogEntry]
 	watchers    map[string]*fileWatcher
 	logger      *log.Logger
 
@@ -94,14 +94,13 @@ func NewFileSourcePlugin(
 	}
 
 	fs := &FileSource{
-		id:          id,
-		proxy:       proxy,
-		config:      opts,
-		match:       regexp.MustCompile(globToRegex(opts.Pattern)),
-		subscribers: make([]chan core.LogEntry, 0),
-		watchers:    make(map[string]*fileWatcher),
-		ownSkipped:  make(map[string]bool),
-		logger:      logger,
+		id:         id,
+		proxy:      proxy,
+		config:     opts,
+		match:      regexp.MustCompile(globToRegex(opts.Pattern)),
+		watchers:   make(map[string]*fileWatcher),
+		ownSkipped: make(map[string]bool),
+		logger:     logger,
 	}
 	for _, f := range []*os.File{os.Stdout, os.Stderr} {
 		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
@@ -138,14 +137,14 @@ func (fs *FileSource) Capabilities() []core.Capability {
 	}
 }
 
-// Subscribe returns a channel for receiving log entries
-func (fs *FileSource) Subscribe() <-chan core.LogEntry {
+// Subscribe returns a queue the source publishes its entries to
+func (fs *FileSource) Subscribe() *core.Queue[core.LogEntry] {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	ch := make(chan core.LogEntry, 1000)
-	fs.subscribers = append(fs.subscribers, ch)
-	return ch
+	q := core.NewQueue[core.LogEntry](1000)
+	fs.subscribers = append(fs.subscribers, q)
+	return q
 }
 
 // Start begins the file monitoring loop
@@ -179,8 +178,8 @@ func (fs *FileSource) Stop() {
 	for _, w := range fs.watchers {
 		w.stop()
 	}
-	for _, ch := range fs.subscribers {
-		close(ch)
+	for _, q := range fs.subscribers {
+		q.Close()
 	}
 	fs.mu.Unlock()
 
@@ -422,24 +421,17 @@ func (fs *FileSource) cleanupWatchers(files []string) {
 // publish waits for every subscriber until Stop: a file can be read later, so
 // a full pipeline slows the reading instead of losing lines, as on stdin. The
 // wait holds no lock, so the scans go on meanwhile.
-func (fs *FileSource) publish(entry core.LogEntry) {
+func (fs *FileSource) publish(entries []core.LogEntry) {
 	fs.mu.RLock()
 	subscribers := fs.subscribers
 	fs.mu.RUnlock()
 
-	fs.totalEntries.Add(1)
-	fs.lastEntryTime.Store(entry.Time)
+	fs.totalEntries.Add(uint64(len(entries)))
+	fs.lastEntryTime.Store(entries[len(entries)-1].Time)
 
-	for _, ch := range subscribers {
-		select {
-		case ch <- entry: // first: a select with both ready picks at random
-			continue
-		default:
-		}
-		select {
-		case ch <- entry:
-		case <-fs.ctx.Done():
-			fs.droppedEntries.Add(1)
+	for _, q := range subscribers {
+		if !q.Put(fs.ctx.Done(), entries...) {
+			fs.droppedEntries.Add(uint64(len(entries)))
 		}
 	}
 }

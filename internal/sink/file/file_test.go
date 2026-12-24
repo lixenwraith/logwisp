@@ -42,7 +42,7 @@ func TestQueuedEntriesReachTheFileWholeAndInOrder(t *testing.T) {
 		}
 		payload := fmt.Appendf(nil, "line %d %s\n", i, strings.Repeat("x", pad))
 		want = append(want, payload...)
-		fs.Input() <- core.TransportEvent{Payload: payload}
+		fs.Input().Put(nil, core.TransportEvent{Payload: payload})
 	}
 	// Queued before Start, so the first write finds them all behind it
 	if err := fs.Start(t.Context()); err != nil {
@@ -73,7 +73,7 @@ func TestRecordsTheWriterLosesAreCounted(t *testing.T) {
 	dir := t.TempDir()
 	fs := newSink(t, dir, map[string]any{"buffer_size": int64(n), "min_disk_free_mb": int64(1) << 40})
 	for range n {
-		fs.Input() <- core.TransportEvent{Payload: append(bytes.Repeat([]byte{'x'}, size-1), '\n')}
+		fs.Input().Put(nil, core.TransportEvent{Payload: append(bytes.Repeat([]byte{'x'}, size-1), '\n')})
 	}
 	if err := fs.Start(t.Context()); err != nil {
 		t.Fatal(err)
@@ -150,7 +150,7 @@ func TestAFailedRotationIsLoggedAndTheSinkWritesOn(t *testing.T) {
 	large := bytes.Repeat([]byte("x"), 600_000)
 	write := func(payload []byte) { // and wait until the writer has taken it
 		n := fs.totalProcessed.Load()
-		fs.Input() <- core.TransportEvent{Payload: append(payload, '\n')}
+		fs.Input().Put(nil, core.TransportEvent{Payload: append(payload, '\n')})
 		for fs.totalProcessed.Load() == n {
 			time.Sleep(time.Millisecond)
 		}

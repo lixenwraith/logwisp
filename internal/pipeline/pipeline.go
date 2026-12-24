@@ -297,29 +297,18 @@ func (p *Pipeline) initSinkCapabilities(out *outlet, cfg config.PluginSinkConfig
 }
 
 // run connects the subscribed sources through the flow to the sinks. It
-// returns once every source channel has closed, at Stop or at end of input.
-func (p *Pipeline) run(ids []string, subscriptions []<-chan core.LogEntry) {
+// returns once every source queue has closed, at Stop or at end of input.
+func (p *Pipeline) run(ids []string, subscriptions []*core.Queue[core.LogEntry]) {
 	defer p.wg.Done()
 	defer p.finish()
 	defer p.logger.Info("msg", "Pipeline processing loop stopped", "pipeline", p.Config.Name)
 
 	var componentWg sync.WaitGroup
-	for i, ch := range subscriptions {
+	for i, q := range subscriptions {
 		componentWg.Add(1)
 		go func() {
 			defer componentWg.Done()
-			// Range drains in-flight entries once the source closes the channel
-			for entry := range ch {
-				// A viewer reads the payload, though chain sinks do not
-				t := p.tap.Load()
-				event, stage, index := p.flow.Load().Process(entry, p.formats || t != nil)
-				if t != nil {
-					t.Offer(core.Tapped{Pipeline: p.Config.Name, Source: ids[i], Stage: stage, Index: index, Event: event})
-				}
-				if stage == "" {
-					p.dispatch(event)
-				}
-			}
+			p.process(ids[i], q)
 		}()
 	}
 
@@ -338,6 +327,33 @@ func (p *Pipeline) run(ids []string, subscriptions []<-chan core.LogEntry) {
 	<-beating
 }
 
+// process takes a source's entries through the flow to the sinks, a batch at
+// a time, until the source closes its queue and what it held is taken: a
+// batch meets one flow and one tap, and costs each sink one hand-off
+func (p *Pipeline) process(source string, q *core.Queue[core.LogEntry]) {
+	var entries []core.LogEntry
+	var events []core.TransportEvent
+	for more := true; more; {
+		<-q.Ready()
+		entries, more = q.Take(entries[:0], core.BatchEntries)
+		// A viewer reads the payload, though chain sinks do not
+		f, t := p.flow.Load(), p.tap.Load()
+		events = events[:0]
+		for _, entry := range entries {
+			event, stage, index := f.Process(entry, p.formats || t != nil)
+			if t != nil {
+				t.Offer(core.Tapped{Pipeline: p.Config.Name, Source: source, Stage: stage, Index: index, Event: event})
+			}
+			if stage == "" {
+				events = append(events, event)
+			}
+		}
+		p.dispatch(events)
+		clear(entries) // nothing of a batch is held while the next is awaited
+		clear(events)
+	}
+}
+
 // beat dispatches the flow's heartbeats until ctx ends or a flow is set
 func (p *Pipeline) beat(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -352,7 +368,7 @@ func (p *Pipeline) beat(ctx context.Context) {
 			if t := p.tap.Load(); t != nil {
 				t.Offer(core.Tapped{Pipeline: p.Config.Name, Event: event})
 			}
-			p.dispatch(event)
+			p.dispatch([]core.TransportEvent{event})
 		case <-p.swapped:
 			return
 		case <-ctx.Done():
@@ -383,26 +399,22 @@ func (p *Pipeline) SetFlow(cfg *config.FlowConfig, f *flow.Flow) {
 	}
 }
 
-// dispatch sends to every sink. A full sink drops the event, counted for it
-// alone, so it cannot stall its siblings, except a backpressure sink, which
-// waits until Stop.
-func (p *Pipeline) dispatch(event core.TransportEvent) {
+// dispatch offers the events to every sink. A full sink drops them, counted
+// for it alone, so it cannot stall its siblings, except a backpressure sink,
+// which is waited for until Stop: one with room still takes them then.
+func (p *Pipeline) dispatch(events []core.TransportEvent) {
+	if len(events) == 0 {
+		return
+	}
 	for _, o := range p.outlets {
-		// A sink with room takes the event first: a select with the release
-		// ready too picks at random, which dropped half of what was in flight
-		select {
-		case o.sink.Input() <- event:
-			continue
-		default:
+		taken := false
+		if input := o.sink.Input(); o.backpressure {
+			taken = input.Put(p.halt, events...)
+		} else {
+			taken = input.Offer(events...)
 		}
-		if !o.backpressure {
-			o.dropped.Add(1)
-			continue
-		}
-		select {
-		case o.sink.Input() <- event:
-		case <-p.halt:
-			o.dropped.Add(1)
+		if !taken {
+			o.dropped.Add(uint64(len(events)))
 		}
 	}
 }
@@ -433,9 +445,9 @@ func (p *Pipeline) Start() error {
 	}
 
 	// Subscribed before Start: a source publishes from its first entry on. One
-	// loop keeps ids beside their channels; map order differs between loops.
+	// loop keeps ids beside their queues; map order differs between loops.
 	ids := make([]string, 0, len(p.Sources))
-	subscriptions := make([]<-chan core.LogEntry, 0, len(p.Sources))
+	subscriptions := make([]*core.Queue[core.LogEntry], 0, len(p.Sources))
 	for id, src := range p.Sources {
 		ids, subscriptions = append(ids, id), append(subscriptions, src.Subscribe())
 	}

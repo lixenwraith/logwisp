@@ -21,7 +21,7 @@ func TestStopCountsWhatIsQueued(t *testing.T) {
 	}
 	ns := created.(*NullSink)
 	for range 1000 {
-		ns.Input() <- core.TransportEvent{Payload: []byte("entry\n")}
+		ns.Input().Put(nil, core.TransportEvent{Payload: []byte("entry\n")})
 	}
 	if err := ns.Start(t.Context()); err != nil {
 		t.Fatal(err)

@@ -61,7 +61,7 @@ func TestWriteFailuresAreCountedAndLoggedOncePerError(t *testing.T) {
 	cs := created.(*ConsoleSink)
 	cs.output = failingWriter{}
 	for i := range 3 {
-		cs.write(core.TransportEvent{Payload: []byte{'a' + byte(i), '\n'}})
+		cs.write([]core.TransportEvent{{Payload: []byte{'a' + byte(i), '\n'}}})
 	}
 	if err := logger.Flush(time.Second); err != nil {
 		t.Fatal(err)
@@ -86,9 +86,9 @@ func TestStopLeavesAStalledOutputAfterTheFlushBound(t *testing.T) {
 	if err := cs.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	cs.Input() <- core.TransportEvent{Payload: []byte("a\n")}
+	cs.Input().Put(nil, core.TransportEvent{Payload: []byte("a\n")})
 	<-out.entered
-	cs.Input() <- core.TransportEvent{Payload: []byte("b\n")}
+	cs.Input().Put(nil, core.TransportEvent{Payload: []byte("b\n")})
 
 	// A Stop that waits for the output fails here rather than hanging
 	release := time.AfterFunc(core.SinkFlushTimeout+2*time.Second, func() { close(out.release) })
