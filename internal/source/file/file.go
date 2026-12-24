@@ -151,8 +151,9 @@ func (fs *FileSource) Subscribe() *core.Queue[core.LogEntry] {
 func (fs *FileSource) Start() error {
 	fs.ctx, fs.cancel = context.WithCancel(context.Background())
 	fs.startTime = time.Now()
-	fs.wg.Add(1)
+	fs.wg.Add(2)
 	go fs.monitorLoop()
+	go fs.pollLoop()
 
 	fs.logger.Info("msg", "File source started",
 		"component", "file_source",
@@ -252,6 +253,33 @@ func (fs *FileSource) monitorLoop() {
 				scan()
 			}
 		}
+	}
+}
+
+// pollLoop has every watcher look at its file each
+// core.FileWatcherPollInterval: one timer for the source, where one a file
+// woke a goroutine a file for nothing while the files were quiet
+func (fs *FileSource) pollLoop() {
+	defer fs.wg.Done()
+	ticker := time.NewTicker(core.FileWatcherPollInterval)
+	defer ticker.Stop()
+	var watchers []*fileWatcher
+	for {
+		select {
+		case <-fs.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		fs.mu.RLock()
+		for _, w := range fs.watchers {
+			watchers = append(watchers, w)
+		}
+		fs.mu.RUnlock()
+		for _, w := range watchers { // outside the lock: a poke stats the file
+			w.poke()
+		}
+		clear(watchers)
+		watchers = watchers[:0]
 	}
 }
 
@@ -439,15 +467,22 @@ func (fs *FileSource) publish(entries []core.LogEntry) {
 // scanFile finds all files in the configured path that match the pattern,
 // sorted, as the directory may list them in any order
 func (fs *FileSource) scanFile() ([]string, error) {
-	root, err := fs.openDir()
-	if err != nil {
+	if _, err := fs.openDir(); err != nil {
 		return nil, err
 	}
-	d, err := root.Open(".")
+	// Listed by its path: the listing of a directory opened in a root stats
+	// every entry for its type, which this one's entries carry. The files
+	// still open in the root, so only the same directory's names are taken.
+	d, err := os.Open(fs.config.Directory)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
+	if info, err := d.Stat(); err != nil {
+		return nil, err
+	} else if !os.SameFile(info, fs.dirInfo) {
+		return nil, errors.New("the directory was replaced as it was listed")
+	}
 
 	// Read a part at a time: only the names that match are kept, so a scan
 	// holds those, not an entry for every file of the directory

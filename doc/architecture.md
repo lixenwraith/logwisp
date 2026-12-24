@@ -405,6 +405,15 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
   with the default `buffer_size` delivered 86% where v0.47.3 delivered 92%.
 - File tailing detects new content within roughly 100 ms (fixed poll), while
   `check_interval_ms` governs how quickly a *newly created* file is noticed.
+  One loop a source polls its files: a stat each, and a watcher is woken
+  only for a file that changed. A scan lists the directory without a stat an
+  entry. Share of one core while every followed file is quiet, same machine:
+
+  ```
+                v0.47.3   v0.48.0
+  100 files       1.95%     1.05%
+  1000 files     18.95%     4.75%
+  ```
 - `http_chain` trades latency for efficiency: entries wait up to
   `flush_interval_ms` (default 1 s) before a batch is sent.
 - Scale out with more pipelines per process, more sinks per pipeline, or more

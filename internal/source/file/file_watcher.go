@@ -75,14 +75,16 @@ type fileWatcher struct {
 	entriesRead  atomic.Uint64
 	lastReadTime core.AtomicTime
 	logger       *log.Logger
-	failed       string      // the last check's error, "" for none; watch's
-	tail         []byte      // the lines before position (lastLines), set with it under mu
-	seen         os.FileInfo // the file as the last check found it, held's while there is one; watch's
-	holds        int         // checks waited for the file to settle, or for held to stop growing; watch's
-	held         *os.File    // the file inode is, open from the check that judged it; watch's
-	tailSize     int64       // the file's size when its last line, unterminated, was last seen to grow; watch's
-	tailWaits    int         // checks since, up to settleChecks; watch's
-	taken        bool        // another watcher goes on reading inode from where this one got; under mu
+	failed       string                      // the last check's error, "" for none; watch's
+	tail         []byte                      // the lines before position (lastLines), set with it under mu
+	seen         os.FileInfo                 // the file as the last check found it, held's while there is one; watch's
+	holds        int                         // checks waited for the file to settle, or for held to stop growing; watch's
+	held         *os.File                    // the file inode is, open from the check that judged it; watch's
+	tailSize     int64                       // the file's size when its last line, unterminated, was last seen to grow; watch's
+	tailWaits    int                         // checks since, up to settleChecks; watch's
+	taken        bool                        // another watcher goes on reading inode from where this one got; under mu
+	wake         chan struct{}               // the source's poll, or stop: time for a check
+	quiet        atomic.Pointer[os.FileInfo] // the file as a check left it, read to its end; nil while there is more to do
 	// how far another watcher of the source read a file (FileSource.othersOf)
 	others func(*os.File, os.FileInfo) (int64, bool)
 }
@@ -102,16 +104,16 @@ func newFileWatcher(dir *atomic.Pointer[os.Root], directory string, raw, fromSta
 		raw:       raw,
 		position:  position,
 		logger:    logger,
+		wake:      make(chan struct{}, 1),
 		others:    func(*os.File, os.FileInfo) (int64, bool) { return 0, false },
 	}
 	return w
 }
 
 // watch follows the file until ctx ends or stop: it finds where to start,
-// again each check until the file opens, then reads what the file gains
+// again each check until the file opens, then reads what the file gains. A
+// check runs when the source's poll finds the file changed, or not yet quiet.
 func (w *fileWatcher) watch(ctx context.Context) error {
-	ticker := time.NewTicker(core.FileWatcherPollInterval)
-	defer ticker.Stop()
 	defer func() {
 		if w.held != nil {
 			w.held.Close()
@@ -128,12 +130,32 @@ func (w *fileWatcher) watch(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-w.wake:
 			if w.isStopped() {
 				return nil
 			}
 		}
 	}
+}
+
+// poke has watch run a check, unless the file is as the last one left it,
+// read to its end: a quiet file costs the source's poll one stat, and its
+// watcher no wake
+func (w *fileWatcher) poke() {
+	if seen := w.quiet.Load(); seen != nil {
+		if info, err := w.dir.Load().Stat(w.name); err == nil && unchanged(info, *seen) {
+			return
+		}
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// unchanged reports whether info is the file seen, with its size and time
+func unchanged(info, seen os.FileInfo) bool {
+	return os.SameFile(info, seen) && info.Size() == seen.Size() && info.ModTime().Equal(seen.ModTime())
 }
 
 // note logs a check's failure as it starts or changes, not every check; the
@@ -148,6 +170,10 @@ func (w *fileWatcher) stop() {
 	w.mu.Lock()
 	w.stopped = true
 	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (w *fileWatcher) getInfo() WatcherInfo {
@@ -172,6 +198,7 @@ func (w *fileWatcher) getInfo() WatcherInfo {
 // file lacking the last line read that still changes is held up to
 // settleChecks, so a slow rewrite is judged once written.
 func (w *fileWatcher) checkFile() error {
+	w.quiet.Store(nil)
 	info, err := w.dir.Load().Stat(w.name)
 	if w.held != nil && (err != nil || !os.SameFile(info, w.seen)) {
 		// The name left the file being read: a rotation renamed or removed it,
@@ -212,7 +239,7 @@ func (w *fileWatcher) checkFile() error {
 			return err
 		}
 	}
-	size, same := info.Size(), w.seen != nil && os.SameFile(info, w.seen) && info.Size() == w.seen.Size() && info.ModTime().Equal(w.seen.ModTime())
+	size, same := info.Size(), w.seen != nil && unchanged(info, w.seen)
 	w.seen = info
 
 	w.mu.Lock()
@@ -220,6 +247,7 @@ func (w *fileWatcher) checkFile() error {
 	w.size, w.modTime = size, info.ModTime()
 	w.mu.Unlock()
 	if same && pos >= size && w.holds == 0 {
+		w.quiet.Store(&info)
 		return nil
 	}
 

@@ -139,6 +139,12 @@ func TestUnreadableFileIsLoggedOnceAndWaitedFor(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { done <- w.watch(ctx) }()
+	go func() { // the source's poll
+		for ctx.Err() == nil {
+			w.poke()
+			time.Sleep(core.FileWatcherPollInterval)
+		}
+	}()
 	time.Sleep(4 * core.FileWatcherPollInterval)
 	if err := errors.Join(os.Remove(path), os.WriteFile(path, []byte("first\n"), 0o600)); err != nil {
 		t.Fatal(err)
@@ -880,5 +886,37 @@ func TestAScanStopsOnlyTheWatchersOfFilesItNoLongerLists(t *testing.T) {
 		if w, ok := source.watchers[path]; ok != kept || kept && w != before[path] {
 			t.Errorf("%s: watcher %p, before %p, want kept %v", name, w, before[path], kept)
 		}
+	}
+}
+
+// The source's poll wakes a watcher whose file changed, or that has not read
+// it to its end yet, and leaves one whose file is as its last check left it
+func TestPollWakesOnlyAWatcherWhoseFileChanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.log")
+	testutil.WriteFile(t, path, "first\n")
+	w := newFileWatcher(dirOf(t, path), path, true, true, func([]core.LogEntry) {}, log.NewLogger())
+	woken := func() bool {
+		w.poke()
+		select {
+		case <-w.wake:
+			return true
+		default:
+			return false
+		}
+	}
+	if !woken() {
+		t.Fatal("a watcher that has not checked its file was left asleep")
+	}
+	for range 2 { // the first reads the file, the second finds it read
+		if err := w.checkFile(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if woken() {
+		t.Fatal("woken for a file read to its end and unchanged")
+	}
+	appendFile(t, path, "second\n")
+	if !woken() {
+		t.Fatal("not woken for a file that grew")
 	}
 }
