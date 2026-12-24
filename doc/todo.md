@@ -209,3 +209,33 @@ lixenwraith/config holds it to, but a plugin's `config` table passes through
 and the composer's JSON: `max_size_mb = "5"` loads there and is refused as
 `interval_ms = "1000"`. Closes with a file's plugin options taking their TOML
 type alone, specs and JSON converting as now; the choice is whether to.
+
+## Performance
+
+[Architecture](architecture.md#performance-notes) holds what was measured.
+
+### Fields are decoded and encoded again by the txt and json formats
+
+- Priority: P2
+- Status: to review
+- Affected files: `internal/format/adapter.go`, and the formatter of
+  `github.com/lixenwraith/log`
+
+An entry's `fields` are JSON text; the formatter takes a map, so the adapter
+decodes them and the formatter encodes the map again, its keys sorted. In a
+pipeline that formats envelope lines as json that is about half the CPU (of
+7.3 s for 1M lines) and 20 of the 22 allocations a line. A formatter call
+that takes the fields as written would close it; it would write their keys in
+the order they came, which is a change of output to decide first.
+
+### The chain sources decode each entry with encoding/json
+
+- Priority: P2
+- Status: to review
+- Affected files: `internal/chain/proto.go`
+
+`chain.DecodeEntry` is 42% of an aggregator's CPU in a profile of a
+`tcp_chain` source feeding the json format and a null sink. A reading of the
+line's own keys, as the file source has for envelope lines (`envelope` in
+`internal/source/file/file_watcher.go`), with the decode kept for any other
+line and a fuzz test holding the two equal, would close it.

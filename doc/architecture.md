@@ -389,32 +389,34 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
 
   ```
                                         v0.47.3   v0.48.0
-  lw < file, raw to stdout                 2.30      1.21
-  lw --format json                         3.33      1.92
-  lw --color always                        4.00      3.07
-  file source, raw, null sink              3.03      1.06
-  file source, txt, null sink              3.42      1.56
-  file source, envelope lines, json       11.9       7.3
-  tcp sink, eight clients                  4.84      2.36
+  lw < file, raw to stdout                 2.25      1.07
+  lw --format json                         3.19      1.60
+  lw --color always                        3.93      2.80
+  file source, raw, null sink              2.75      0.96
+  file source, txt, null sink              3.06      1.48
+  file source, envelope lines, json       11.2       7.1
+  tcp sink, eight clients                  4.87      2.19
   ```
 
-  The tcp sink's resident memory in that run fell from 53 to 19 MiB. A line
+  The tcp sink's resident memory in that run fell from 53 to 22 MiB. A line
   costs two allocations as before, its text and its payload. An envelope
-  line whose strings hold no escape is no longer decoded, which is 2 of the
-  4.6 s its row gained, and 22 allocations a line where there were 26. A burst past a
-  queue is handed on as fast as it is read, so a queue it outruns can lose
-  more of it than before: a `tcp_chain` sink fed 2000 lines every 100 ms
-  with the default `buffer_size` delivered 86% where v0.47.3 delivered 92%.
+  line whose strings hold no escape is no longer decoded: half of what its
+  row gained, and 22 allocations a line where there were 26.
+- A burst larger than a queue that drops still loses a part to it, as
+  before. Bursts of twice the default queue, share delivered: a `tcp_chain`
+  sink 90% on both versions and an
+  `http_chain` sink 82% (60% on v0.47.3), fed 2000 lines every 100 ms; a
+  `tcp` sink's clients 82 to 94% (87 to 93%), fed 500 lines every 10 ms.
 - File tailing detects new content within roughly 100 ms (fixed poll), while
   `check_interval_ms` governs how quickly a *newly created* file is noticed.
-  One loop a source polls its files: a stat each, and a watcher is woken
+  One loop per source polls its files: a stat each, and a watcher is woken
   only for a file that changed. A scan lists the directory without a stat an
   entry. Share of one core while every followed file is quiet, same machine:
 
   ```
                 v0.47.3   v0.48.0
-  100 files       1.95%     1.05%
-  1000 files     18.95%     4.75%
+  100 files        1.9%      1.1%
+  1000 files      18%        4.8%
   ```
 - `http_chain` trades latency for efficiency: entries wait up to
   `flush_interval_ms` (default 1 s) before a batch is sent.
