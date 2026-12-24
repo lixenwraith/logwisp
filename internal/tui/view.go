@@ -669,7 +669,7 @@ func (a *app) viewKey(ev terminal.Event) {
 		a.dialog = a.pointMenu()
 	case is(ev, terminal.KeyNone, "c"):
 		v.clear()
-	case is(ev, terminal.KeySpace, " "):
+	case is(ev, terminal.KeyNone, " "):
 		a.pin()
 	case is(ev, terminal.KeyNone, "P"):
 		a.pinsAlone()

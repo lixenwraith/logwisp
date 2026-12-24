@@ -324,7 +324,7 @@ func (a *app) inspectKey(ev terminal.Event) bool {
 	k := l.key
 	cur := a.value(l.node, k.Name)
 	focus := ui.Focus{Index: a.insp.cursor, Len: len(lines)}
-	enter, space := is(ev, terminal.KeyEnter, ""), is(ev, terminal.KeySpace, " ")
+	enter, space := is(ev, terminal.KeyEnter, ""), is(ev, terminal.KeyNone, " ")
 	left, right := is(ev, terminal.KeyLeft, "h"), is(ev, terminal.KeyRight, "l")
 	switch {
 	case focus.HandleKey(ev.Key, ev.Modifiers):
