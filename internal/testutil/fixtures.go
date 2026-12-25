@@ -19,6 +19,37 @@ import (
 	"time"
 )
 
+// Each gives the items of q, a core.Queue, one at a time, as a channel, to a
+// test that waits on single entries; the channel is closed once the queue
+// has ended. core's own tests import this package, so it names no core type.
+func Each[T any](t testing.TB, q interface {
+	Ready() <-chan struct{}
+	Take(dst []T, most int) ([]T, bool)
+}) <-chan T {
+	out, stop := make(chan T), make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	go func() {
+		defer close(out)
+		var items []T
+		for more := true; more; {
+			select {
+			case <-q.Ready():
+			case <-stop:
+				return
+			}
+			items, more = q.Take(items[:0], 1)
+			for _, item := range items {
+				select {
+				case out <- item:
+				case <-stop:
+					return
+				}
+			}
+		}
+	}()
+	return out
+}
+
 // ClearEnvPrefix isolates overrides while preserving the caller's environment.
 // Like testing.Setenv, it must not be used by parallel tests.
 func ClearEnvPrefix(t testing.TB, prefix string) {

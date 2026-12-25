@@ -25,7 +25,7 @@ import (
 // finiteSource publishes n entries as soon as it starts, then those feed
 // sends when there is one, and ends once feed and hold close, when there are
 // those. Entries carry its id as their Source. With fail it does not start,
-// as a source whose port is taken; stopped unstarted, it closes its channels,
+// as a source whose port is taken; stopped unstarted, it closes its queues,
 // as the plugins do.
 type finiteSource struct {
 	id    string
@@ -33,15 +33,15 @@ type finiteSource struct {
 	fail  bool
 	hold  chan struct{}
 	feed  chan string
-	subs  []chan core.LogEntry
+	subs  []*core.Queue[core.LogEntry]
 	begun atomic.Bool // taken by Start, or by a Stop before it
 }
 
 func (s *finiteSource) Capabilities() []core.Capability { return nil }
-func (s *finiteSource) Subscribe() <-chan core.LogEntry {
-	ch := make(chan core.LogEntry, 1)
-	s.subs = append(s.subs, ch)
-	return ch
+func (s *finiteSource) Subscribe() *core.Queue[core.LogEntry] {
+	q := core.NewQueue[core.LogEntry](1)
+	s.subs = append(s.subs, q)
+	return q
 }
 func (s *finiteSource) Start() error {
 	if s.fail {
@@ -52,9 +52,9 @@ func (s *finiteSource) Start() error {
 	}
 	go func() {
 		for i := range s.n {
-			for _, ch := range s.subs {
+			for _, q := range s.subs {
 				msg := strconv.Itoa(i)
-				ch <- core.LogEntry{Time: time.Now(), Source: s.id, Message: msg, RawSize: int64(len(msg))}
+				q.Put(nil, core.LogEntry{Time: time.Now(), Source: s.id, Message: msg, RawSize: int64(len(msg))})
 			}
 		}
 		for s.feed != nil {
@@ -62,42 +62,58 @@ func (s *finiteSource) Start() error {
 			if !ok {
 				break
 			}
-			for _, ch := range s.subs {
-				ch <- core.LogEntry{Time: time.Now(), Source: s.id, Message: msg, RawSize: int64(len(msg))}
+			for _, q := range s.subs {
+				q.Put(nil, core.LogEntry{Time: time.Now(), Source: s.id, Message: msg, RawSize: int64(len(msg))})
 			}
 		}
 		if s.hold != nil {
 			<-s.hold
 		}
-		for _, ch := range s.subs {
-			close(ch)
+		for _, q := range s.subs {
+			q.Close()
 		}
 	}()
 	return nil
 }
 func (s *finiteSource) Stop() {
 	if s.begun.CompareAndSwap(false, true) {
-		for _, ch := range s.subs {
-			close(ch)
+		for _, q := range s.subs {
+			q.Close()
 		}
 	}
 }
 func (s *finiteSource) GetStats() source.SourceStats { return source.SourceStats{} }
 
+// queue is a sink's input that is full once it holds limit events; one of
+// limit zero is full from the start, as an input nobody reads
+func queue(limit int) *core.Queue[core.TransportEvent] {
+	q := core.NewQueue[core.TransportEvent](limit)
+	if limit == 0 {
+		q.Offer(core.TransportEvent{})
+	}
+	return q
+}
+
 // slowSink applies backpressure; a nil out never reads at all
 type slowSink struct {
-	in  chan core.TransportEvent
+	in  *core.Queue[core.TransportEvent]
 	out chan string
 }
 
-func (s *slowSink) Capabilities() []core.Capability   { return []core.Capability{core.CapBackpressure} }
-func (s *slowSink) Input() chan<- core.TransportEvent { return s.in }
+func (s *slowSink) Capabilities() []core.Capability {
+	return []core.Capability{core.CapBackpressure}
+}
+func (s *slowSink) Input() *core.Queue[core.TransportEvent] { return s.in }
 func (s *slowSink) Start(context.Context) error {
 	if s.out != nil {
 		go func() {
-			for e := range s.in {
-				time.Sleep(10 * time.Microsecond)
-				s.out <- e.Entry.Message
+			var events []core.TransportEvent
+			for range s.in.Ready() {
+				events, _ = s.in.Take(events[:0], 1)
+				for _, e := range events {
+					time.Sleep(10 * time.Microsecond)
+					s.out <- e.Entry.Message
+				}
 			}
 		}()
 	}
@@ -106,15 +122,17 @@ func (s *slowSink) Start(context.Context) error {
 func (s *slowSink) Stop()                    {}
 func (s *slowSink) GetStats() sink.SinkStats { return sink.SinkStats{} }
 
-// fullSink declares no backpressure and never reads its unbuffered input:
-// dispatch drops every event for it
-type fullSink struct{ in chan core.TransportEvent }
+// fullSink declares no backpressure and never reads its input: dispatch drops
+// every event for it once that is full
+type fullSink struct {
+	in *core.Queue[core.TransportEvent]
+}
 
-func (s *fullSink) Capabilities() []core.Capability   { return nil }
-func (s *fullSink) Input() chan<- core.TransportEvent { return s.in }
-func (s *fullSink) Start(context.Context) error       { return nil }
-func (s *fullSink) Stop()                             {}
-func (s *fullSink) GetStats() sink.SinkStats          { return sink.SinkStats{} }
+func (s *fullSink) Capabilities() []core.Capability         { return nil }
+func (s *fullSink) Input() *core.Queue[core.TransportEvent] { return s.in }
+func (s *fullSink) Start(context.Context) error             { return nil }
+func (s *fullSink) Stop()                                   {}
+func (s *fullSink) GetStats() sink.SinkStats                { return sink.SinkStats{} }
 
 var testSinks = map[string]sink.Sink{}
 
@@ -138,7 +156,7 @@ func init() {
 // What sources published before another failed to start reaches the sinks
 // once the pipeline stops, whichever of them started first
 func TestAFailedStartDeliversWhatStartedSourcesPublished(t *testing.T) {
-	s := &slowSink{in: make(chan core.TransportEvent, 1000)}
+	s := &slowSink{in: queue(1000)}
 	testSinks[t.Name()] = s
 	for range 20 {
 		p, err := NewPipeline(&config.PipelineConfig{
@@ -160,11 +178,8 @@ func TestAFailedStartDeliversWhatStartedSourcesPublished(t *testing.T) {
 			want = 100
 		}
 		p.Shutdown()
-		if got := len(s.in); got != want {
-			t.Fatalf("the sinks got %d of the %d entries published", got, want)
-		}
-		for len(s.in) > 0 {
-			<-s.in
+		if got, _ := s.in.Take(nil, 0); len(got) != want {
+			t.Fatalf("the sinks got %d of the %d entries published", len(got), want)
 		}
 	}
 }
@@ -188,7 +203,7 @@ func newTestPipeline(t *testing.T, n int, s *slowSink) *Pipeline {
 func TestChainSinksAloneSkipFormattingUnlessTapped(t *testing.T) {
 	const n = 10
 	for _, tapped := range []bool{false, true} {
-		s := &fullSink{in: make(chan core.TransportEvent, n)}
+		s := &fullSink{in: queue(n)}
 		testSinks[t.Name()] = s
 		p, err := NewPipeline(&config.PipelineConfig{
 			Name:          t.Name(),
@@ -206,10 +221,11 @@ func TestChainSinksAloneSkipFormattingUnlessTapped(t *testing.T) {
 		}
 		<-p.Finished()
 		p.Shutdown()
-		formatted, first := p.flow.Load().GetStats()["total_formatted"], <-s.in
-		if want := map[bool]uint64{true: n}[tapped]; formatted != want || len(s.in) != n-1 ||
-			first.Entry.Message != "0" || (len(first.Payload) > 0) != tapped {
-			t.Errorf("tapped %v: %v formatted, %d events, the first %+v", tapped, formatted, len(s.in)+1, first)
+		formatted := p.flow.Load().GetStats()["total_formatted"]
+		events, _ := s.in.Take(nil, 0)
+		if want := map[bool]uint64{true: n}[tapped]; formatted != want || len(events) != n ||
+			events[0].Entry.Message != "0" || (len(events[0].Payload) > 0) != tapped {
+			t.Errorf("tapped %v: %v formatted, %d events: %+v", tapped, formatted, len(events), events)
 		}
 	}
 }
@@ -218,7 +234,7 @@ func TestChainSinksAloneSkipFormattingUnlessTapped(t *testing.T) {
 // and the pipeline reports Finished when its input ends.
 func TestFiniteInputReachesBackpressureSinkWhole(t *testing.T) {
 	const n = 2000
-	s := &slowSink{in: make(chan core.TransportEvent, 1), out: make(chan string, n)}
+	s := &slowSink{in: queue(1), out: make(chan string, n)}
 	p := newTestPipeline(t, n, s)
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
@@ -238,7 +254,7 @@ func TestFiniteInputReachesBackpressureSinkWhole(t *testing.T) {
 
 // Stop releases a dispatch blocked on a sink that never reads
 func TestStopReleasesStalledBackpressureSink(t *testing.T) {
-	p := newTestPipeline(t, 100, &slowSink{in: make(chan core.TransportEvent, 1)})
+	p := newTestPipeline(t, 100, &slowSink{in: queue(1)})
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +286,7 @@ func TestTapSeesEachVerdict(t *testing.T) {
 	}
 	for _, all := range []bool{false, true} {
 		hold := make(chan struct{})
-		sink := &slowSink{in: make(chan core.TransportEvent, 4*n)}
+		sink := &slowSink{in: queue(4 * n)}
 		testSinks[t.Name()] = sink
 		p, err := NewPipeline(&config.PipelineConfig{
 			Name: t.Name(),
@@ -341,8 +357,8 @@ func TestTapSeesEachVerdict(t *testing.T) {
 				}
 			}
 		}
-		if tap.Dropped() != 0 || len(sink.in) != passed {
-			t.Errorf("all=%v: a tap with room dropped %d; the sink got %d, %d passed", all, tap.Dropped(), len(sink.in), passed)
+		if tap.Dropped() != 0 || sink.in.Len() != passed {
+			t.Errorf("all=%v: a tap with room dropped %d; the sink got %d, %d passed", all, tap.Dropped(), sink.in.Len(), passed)
 		}
 	}
 }
@@ -351,7 +367,7 @@ func TestTapSeesEachVerdict(t *testing.T) {
 // the sink, and the tap counts what it could not take.
 func TestFullTapNeverStallsAPipeline(t *testing.T) {
 	const n = 2000
-	s := &slowSink{in: make(chan core.TransportEvent, 1), out: make(chan string, n)}
+	s := &slowSink{in: queue(1), out: make(chan string, n)}
 	p := newTestPipeline(t, n, s)
 	tap := core.NewTap(1, 0)
 	p.SetTap(tap)
@@ -381,7 +397,7 @@ func TestFullTapNeverStallsAPipeline(t *testing.T) {
 // its filters' start over
 func TestSetFlowSwapsTheFlowInPlace(t *testing.T) {
 	feed := make(chan string)
-	testSinks[t.Name()] = &slowSink{in: make(chan core.TransportEvent, 64)}
+	testSinks[t.Name()] = &slowSink{in: queue(64)}
 	exclude := func(pattern string) []config.FilterConfig {
 		return []config.FilterConfig{{Type: "exclude", Patterns: []string{pattern}}}
 	}
@@ -479,8 +495,8 @@ func TestSetFlowSwapsTheFlowInPlace(t *testing.T) {
 func TestDispatchCountsEachSinksDrops(t *testing.T) {
 	const n = 200
 	full, slow := t.Name()+"/full", t.Name()+"/slow"
-	testSinks[full] = &fullSink{in: make(chan core.TransportEvent)}
-	got := &slowSink{in: make(chan core.TransportEvent, 1), out: make(chan string, n)}
+	testSinks[full] = &fullSink{in: queue(0)}
+	got := &slowSink{in: queue(1), out: make(chan string, n)}
 	testSinks[slow] = got
 	p, err := NewPipeline(&config.PipelineConfig{
 		Name:          t.Name(),
@@ -509,44 +525,47 @@ func TestDispatchCountsEachSinksDrops(t *testing.T) {
 }
 
 // Once Stop releases dispatch, a backpressure sink with room still takes each
-// entry, and only a full one drops it: a select with the release ready too
-// picks at random, which dropped about half of what was in flight
+// entry, and only a full one drops it: a wait that the release could win too
+// dropped about half of what was in flight
 func TestReleasedDispatchStillFillsASinkWithRoom(t *testing.T) {
 	const n = 1000
-	room, full := &slowSink{in: make(chan core.TransportEvent, n)}, &slowSink{in: make(chan core.TransportEvent)}
+	room, full := &slowSink{in: queue(n)}, &slowSink{in: queue(0)}
 	p := &Pipeline{halt: make(chan struct{}), outlets: []*outlet{{sink: room, backpressure: true}, {sink: full, backpressure: true}}}
 	close(p.halt)
 	for range n {
-		p.dispatch(core.TransportEvent{})
+		p.dispatch([]core.TransportEvent{{}})
 	}
-	if len(room.in) != n || p.outlets[0].dropped.Load() != 0 || p.outlets[1].dropped.Load() != n {
+	if room.in.Len() != n || p.outlets[0].dropped.Load() != 0 || p.outlets[1].dropped.Load() != n {
 		t.Fatalf("a sink with room took %d of %d, dropped %d; a full one dropped %d",
-			len(room.in), n, p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load())
+			room.in.Len(), n, p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load())
 	}
 }
 
-// benchSource publishes n copies of entry as fast as the pipeline takes them
+// benchSource publishes n copies of entry as fast as the pipeline takes them,
+// a batch at a time, as a source that has that much to read
 type benchSource struct {
 	n     int
 	entry core.LogEntry
-	subs  []chan core.LogEntry
+	subs  []*core.Queue[core.LogEntry]
 }
 
 func (s *benchSource) Capabilities() []core.Capability { return nil }
-func (s *benchSource) Subscribe() <-chan core.LogEntry {
-	ch := make(chan core.LogEntry, 1000)
-	s.subs = append(s.subs, ch)
-	return ch
+func (s *benchSource) Subscribe() *core.Queue[core.LogEntry] {
+	q := core.NewQueue[core.LogEntry](1000)
+	s.subs = append(s.subs, q)
+	return q
 }
 func (s *benchSource) Start() error {
 	go func() {
-		for range s.n {
-			for _, ch := range s.subs {
-				ch <- s.entry
+		batch := slices.Repeat([]core.LogEntry{s.entry}, core.BatchEntries)
+		for left := s.n; left > 0; left -= len(batch) {
+			batch = batch[:min(left, len(batch))]
+			for _, q := range s.subs {
+				q.Put(nil, batch...)
 			}
 		}
-		for _, ch := range s.subs {
-			close(ch)
+		for _, q := range s.subs {
+			q.Close()
 		}
 	}()
 	return nil
@@ -556,17 +575,21 @@ func (s *benchSource) GetStats() source.SourceStats { return source.SourceStats{
 
 // countSink takes n events, then closes done
 type countSink struct {
-	in   chan core.TransportEvent
+	in   *core.Queue[core.TransportEvent]
 	n    int
 	done chan struct{}
 }
 
-func (s *countSink) Capabilities() []core.Capability   { return []core.Capability{core.CapBackpressure} }
-func (s *countSink) Input() chan<- core.TransportEvent { return s.in }
+func (s *countSink) Capabilities() []core.Capability {
+	return []core.Capability{core.CapBackpressure}
+}
+func (s *countSink) Input() *core.Queue[core.TransportEvent] { return s.in }
 func (s *countSink) Start(context.Context) error {
 	go func() {
-		for range s.n {
-			<-s.in
+		var events []core.TransportEvent
+		for took := 0; took < s.n; took += len(events) {
+			<-s.in.Ready()
+			events, _ = s.in.Take(events[:0], 0)
 		}
 		close(s.done)
 	}()
@@ -581,8 +604,8 @@ func init() {
 	})
 }
 
-// BenchmarkPipeline is an entry's way from a source's channel through the
-// flow to every sink's input, per entry
+// BenchmarkPipeline is an entry's way from a source's queue through the flow
+// to every sink's input, per entry
 func BenchmarkPipeline(b *testing.B) {
 	entry := core.LogEntry{Time: time.Now(), Source: "app.log", Level: "INFO",
 		Message: "GET /api/v1/users/42 200 1.2ms user=alice request_id=7f3a9c2e", RawSize: 64}
@@ -600,7 +623,7 @@ func BenchmarkPipeline(b *testing.B) {
 			var sinks []*countSink
 			for i := range c.sinks {
 				id := fmt.Sprintf("%s/%d", b.Name(), i)
-				s := &countSink{in: make(chan core.TransportEvent, 1000), n: b.N, done: make(chan struct{})}
+				s := &countSink{in: queue(1000), n: b.N, done: make(chan struct{})}
 				testSinks[id], sinks = s, append(sinks, s)
 				cfg.PluginSinks = append(cfg.PluginSinks, config.PluginSinkConfig{ID: id, Type: "null"})
 			}

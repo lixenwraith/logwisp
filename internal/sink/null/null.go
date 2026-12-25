@@ -28,11 +28,11 @@ type NullSink struct {
 	proxy   *session.Proxy
 	session *session.Session
 
-	input  chan core.TransportEvent
+	input  *core.Queue[core.TransportEvent]
 	logger *log.Logger
 
 	done      chan struct{}
-	exited    chan struct{} // closed when processLoop has counted what was queued
+	exited    chan struct{} // closed once what was queued is counted
 	started   atomic.Bool
 	startTime time.Time
 
@@ -53,7 +53,7 @@ func NewNullSinkPlugin(
 	ns := &NullSink{
 		id:     id,
 		proxy:  proxy,
-		input:  make(chan core.TransportEvent, 1000),
+		input:  core.NewQueue[core.TransportEvent](1000),
 		done:   make(chan struct{}),
 		exited: make(chan struct{}),
 		logger: logger,
@@ -81,14 +81,17 @@ func (ns *NullSink) Capabilities() []core.Capability {
 	}
 }
 
-func (ns *NullSink) Input() chan<- core.TransportEvent {
+func (ns *NullSink) Input() *core.Queue[core.TransportEvent] {
 	return ns.input
 }
 
 func (ns *NullSink) Start(ctx context.Context) error {
 	ns.startTime = time.Now()
 	ns.started.Store(true)
-	go ns.processLoop(ctx)
+	go func() {
+		defer close(ns.exited)
+		sink.Loop(ctx, ns.done, ns.input, ns.count)
+	}()
 	ns.logger.Debug("msg", "Null sink started",
 		"component", "null_sink",
 		"instance_id", ns.id)
@@ -123,37 +126,15 @@ func (ns *NullSink) GetStats() sink.SinkStats {
 	}
 }
 
-// processLoop counts events until stopped, then what is queued: what a
-// measured source or flow sent must appear in the counts
-func (ns *NullSink) processLoop(ctx context.Context) {
-	defer close(ns.exited)
-	for {
-		select {
-		case event := <-ns.input:
-			ns.count(event)
-		case <-ctx.Done():
-			ns.drain()
-			return
-		case <-ns.done:
-			ns.drain()
-			return
-		}
+// count counts events, those queued at Stop too: what a measured source or
+// flow sent must appear in the counts
+func (ns *NullSink) count(events []core.TransportEvent) bool {
+	size := 0
+	for i := range events {
+		size += len(events[i].Payload)
 	}
-}
-
-func (ns *NullSink) drain() {
-	for {
-		select {
-		case event := <-ns.input:
-			ns.count(event)
-		default:
-			return
-		}
-	}
-}
-
-func (ns *NullSink) count(event core.TransportEvent) {
-	ns.totalReceived.Add(1)
-	ns.totalBytes.Add(uint64(len(event.Payload)))
+	ns.totalReceived.Add(uint64(len(events)))
+	ns.totalBytes.Add(uint64(size))
 	ns.lastReceived.Store(time.Now())
+	return true
 }

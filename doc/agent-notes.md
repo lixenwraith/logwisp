@@ -53,3 +53,23 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
 - lw's tests pass against a config library whose answers changed: what an
   operator reads is held by running the binary on a fixed list of broken
   files and comparing the lines and exit codes with the release before.
+- A full-speed run of a pipeline whose sink drops (`file`, `tcp_chain`,
+  `http_chain`) measures nothing between two builds: each drops its own share
+  of the input. Pace the input, or raise `buffer_size` past the burst, and
+  count what arrives; a file source hands on a tenth of a second's lines at
+  once.
+- Goroutines that each wake on a timer of their own cost about 20 µs a wake
+  in a process otherwise idle, most of it the scheduler looking for work: a
+  thousand watchers on 100 ms tickers took a fifth of a core. One loop that
+  looks at all of them costs its syscalls.
+- `ReadDir` on a directory opened in an `os.Root` stats every entry to learn
+  its type; on one opened by its path the listing carries the types. The file
+  source lists by path and opens the files in its root.
+- terminal v0.38: once its terminal is gone, `PollEvent` answers
+  `EventClosed` at once, every call. A loop that goes on after it, as lw's
+  does until its pipelines stop, waits on something else or spins.
+  `SetSignalMode(false)` leaves SIGTERM and SIGHUP to the program.
+- `core.Queue.Offer` yields once to the reader of a full queue. Whether the
+  reader then runs is the scheduler's, which takes a goroutine from its
+  global queue out of turn every 61st time: a test of it counts, and does not
+  expect every batch through.

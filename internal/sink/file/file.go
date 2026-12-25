@@ -34,7 +34,7 @@ type FileSink struct {
 	config *config.FileSinkOptions
 
 	// Application
-	input        chan core.TransportEvent
+	input        *core.Queue[core.TransportEvent]
 	writer       *log.Logger // internal logger for file writing
 	writerConfig *log.Config
 	logger       *log.Logger // application logger
@@ -97,7 +97,7 @@ func NewFileSinkPlugin(
 		id:           id,
 		proxy:        proxy,
 		config:       opts,
-		input:        make(chan core.TransportEvent, opts.BufferSize),
+		input:        core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		writer:       log.NewLogger(),
 		writerConfig: writerConfig,
 		done:         make(chan struct{}),
@@ -131,7 +131,7 @@ func (fs *FileSink) Capabilities() []core.Capability {
 	}
 }
 
-func (fs *FileSink) Input() chan<- core.TransportEvent {
+func (fs *FileSink) Input() *core.Queue[core.TransportEvent] {
 	return fs.input
 }
 
@@ -149,7 +149,10 @@ func (fs *FileSink) Start(ctx context.Context) error {
 
 	fs.startTime = time.Now()
 	fs.started.Store(true)
-	go fs.processLoop(ctx)
+	go func() {
+		defer close(fs.exited)
+		sink.Loop(ctx, fs.done, fs.input, fs.write)
+	}()
 
 	fs.logger.Info("msg", "File sink started",
 		"component", "file_sink",
@@ -226,51 +229,24 @@ func (fs *FileSink) GetStats() sink.SinkStats {
 	}
 }
 
-// processLoop writes transport events until stopped, then what is queued
-func (fs *FileSink) processLoop(ctx context.Context) {
-	defer close(fs.exited)
-	for {
-		select {
-		case event := <-fs.input:
-			fs.write(event)
-		case <-ctx.Done():
-			fs.drain()
-			return
-		case <-fs.done:
-			fs.drain()
-			return
-		}
-	}
-}
-
-func (fs *FileSink) drain() {
-	for {
-		select {
-		case event := <-fs.input:
-			fs.write(event)
-		default:
-			return
-		}
-	}
-}
-
-// write hands the writer the payload with those queued behind it, a batch a
-// record, so a burst takes one write and one slot of the writer's queue. The
-// writer keeps what it is handed until it writes it, so it is handed a copy
-// of the batch, no larger than what it holds.
-func (fs *FileSink) write(event core.TransportEvent) {
-	for more := true; more; {
-		batch, n := event.Payload, 1
-		more = false
-		if len(fs.input) > 0 && len(batch) < core.SinkWriteBatchBytes {
-			fs.batch, n, event, more = sink.Batch(fs.batch, event, fs.input, payload)
-			batch = bytes.Clone(fs.batch)
-		}
-		fs.writer.Write(batch)
-		fs.totalProcessed.Add(uint64(n))
+// write hands the writer the events' payloads, a batch a record, so a burst
+// takes one write and one slot of the writer's queue. The writer keeps what
+// it is handed until it writes it: an event's own payload when it comes
+// alone, else a copy of the batch, no larger than what it holds.
+func (fs *FileSink) write(events []core.TransportEvent) bool {
+	if len(events) == 1 {
+		fs.writer.Write(events[0].Payload)
+		fs.totalProcessed.Add(1)
 		fs.lastProcessed.Store(time.Now())
+		return true
 	}
-	fs.batch = sink.Kept(fs.batch)
+	fs.batch, _ = sink.Batches(fs.batch, events, payload, func(batch []byte, n int) bool {
+		fs.writer.Write(bytes.Clone(batch))
+		fs.totalProcessed.Add(uint64(n))
+		return true
+	})
+	fs.lastProcessed.Store(time.Now())
+	return true
 }
 
 func payload(dst []byte, event core.TransportEvent) []byte { return append(dst, event.Payload...) }

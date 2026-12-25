@@ -252,7 +252,10 @@ the filter stage logs several lines per entry evaluated.
 ### Buffers
 
 - `total_dropped_by_sink` climbing while the sink is healthy: a burst
-  outran its queue; raise `buffer_size`
+  outran its queue; raise `buffer_size`. The file source reads what a file
+  gained since its last look, every 100 ms, as one burst, so a `file`,
+  `tcp_chain` or `http_chain` sink fed N lines a second from one needs a
+  `buffer_size` of N/10 at least
 - `dropped_writes` on a network sink:
   - a client slower than the sustained rate: drops are intended
   - a burst above `client_buffer_size`, lost even to a fast reader: keep

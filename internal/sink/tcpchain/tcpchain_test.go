@@ -59,10 +59,7 @@ func TestRefusingSourceIsRetriedWithBackoff(t *testing.T) {
 	t.Cleanup(sink.Stop)
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		select {
-		case sink.Input() <- core.TransportEvent{Time: time.Now(), Payload: []byte("entry")}:
-		default:
-		}
+		sink.Input().Offer(core.TransportEvent{Time: time.Now(), Payload: []byte("entry")})
 		time.Sleep(5 * time.Millisecond)
 	}
 	// 20 ms doubling reaches 1.5 s in about 7 attempts; a constant delay
@@ -118,7 +115,7 @@ func TestALinkTheSourceClosedIsDialledAgain(t *testing.T) {
 	t.Cleanup(sink.Stop)
 	for i, wait := range []time.Duration{0, 400 * time.Millisecond} {
 		time.Sleep(wait)
-		sink.Input() <- core.TransportEvent{Time: time.Now(), Payload: fmt.Appendf(nil, "entry %d", i)}
+		sink.Input().Put(nil, core.TransportEvent{Time: time.Now(), Payload: fmt.Appendf(nil, "entry %d", i)})
 		select {
 		case <-entries:
 		case <-time.After(2 * time.Second):
@@ -173,7 +170,7 @@ func TestStopDeliversTheQueueWithinTheBound(t *testing.T) {
 		}
 		sink := created.(*TCPChainSink)
 		for i := range n {
-			sink.Input() <- core.TransportEvent{Time: time.Now(), Payload: fmt.Appendf(nil, "entry %d %s", i, padding)}
+			sink.Input().Put(nil, core.TransportEvent{Time: time.Now(), Payload: fmt.Appendf(nil, "entry %d %s", i, padding)})
 		}
 		if err := sink.Start(t.Context()); err != nil {
 			t.Fatal(err)

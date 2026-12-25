@@ -125,7 +125,7 @@ func TestStopWritesQueuedEventsToReadingClients(t *testing.T) {
 	sink.clientsMu.Lock()
 	padding := strings.Repeat("x", 8192)
 	for i := range n {
-		sink.Input() <- core.TransportEvent{Payload: fmt.Appendf(nil, "line %d %s\n", i, padding)}
+		sink.Input().Put(nil, core.TransportEvent{Payload: fmt.Appendf(nil, "line %d %s\n", i, padding)})
 	}
 	stopped := make(chan time.Duration)
 	go func() {

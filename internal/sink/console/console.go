@@ -43,7 +43,7 @@ type ConsoleSink struct {
 	palette *palette // nil when color is off
 
 	// Application
-	input  chan core.TransportEvent
+	input  *core.Queue[core.TransportEvent]
 	output io.Writer
 	logger *log.Logger // application logger
 	batch  []byte      // the lines of one write, reused
@@ -60,7 +60,7 @@ type ConsoleSink struct {
 	totalProcessed atomic.Uint64
 	lastProcessed  core.AtomicTime
 	writeErrors    atomic.Uint64 // entries a failed write lost
-	lastErr        string        // the last write error logged; processLoop alone writes it
+	lastErr        string        // the last write error logged; write alone sets it
 }
 
 // levelStyles and markStyles are ANSI 16, so the terminal's theme picks the
@@ -113,7 +113,7 @@ func NewConsoleSinkPlugin(
 		config:  opts,
 		escape:  opts.Escape == "always" || opts.Escape == "auto" && term.IsTerminal(int(output.Fd())),
 		palette: pal,
-		input:   make(chan core.TransportEvent, opts.BufferSize),
+		input:   core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		output:  output,
 		done:    make(chan struct{}),
 		exited:  make(chan struct{}),
@@ -157,8 +157,8 @@ func (cs *ConsoleSink) Capabilities() []core.Capability {
 	}
 }
 
-// Input returns the channel for sending transport events
-func (cs *ConsoleSink) Input() chan<- core.TransportEvent {
+// Input returns the queue transport events are offered to
+func (cs *ConsoleSink) Input() *core.Queue[core.TransportEvent] {
 	return cs.input
 }
 
@@ -166,7 +166,10 @@ func (cs *ConsoleSink) Input() chan<- core.TransportEvent {
 func (cs *ConsoleSink) Start(ctx context.Context) error {
 	cs.startTime = time.Now()
 	cs.started.Store(true)
-	go cs.processLoop(ctx)
+	go func() {
+		defer close(cs.exited)
+		sink.Loop(ctx, cs.done, cs.input, cs.write)
+	}()
 	cs.logger.Info("msg", "Console sink started",
 		"component", "console_sink",
 		"target", cs.config.Target)
@@ -194,7 +197,7 @@ func (cs *ConsoleSink) Stop() {
 				"component", "console_sink",
 				"instance_id", cs.id,
 				"target", cs.config.Target,
-				"queued", len(cs.input))
+				"queued", cs.input.Len())
 		}
 	}
 
@@ -224,41 +227,15 @@ func (cs *ConsoleSink) GetStats() sink.SinkStats {
 	}
 }
 
-// processLoop writes transport events until stopped, then what is queued
-func (cs *ConsoleSink) processLoop(ctx context.Context) {
-	defer close(cs.exited)
-	for {
-		select {
-		case event := <-cs.input:
-			cs.write(event)
-		case <-ctx.Done():
-			cs.drain()
-			return
-		case <-cs.done:
-			cs.drain()
-			return
+// write writes the events' lines, a batch a write, until Stop gives up on a
+// stalled output; a batch a write fails is lost, as its lines would be one by
+// one
+func (cs *ConsoleSink) write(events []core.TransportEvent) (more bool) {
+	cs.batch, more = sink.Batches(cs.batch, events, cs.line, func(batch []byte, n int) bool {
+		if cs.abandoned.Load() {
+			return false
 		}
-	}
-}
-
-func (cs *ConsoleSink) drain() {
-	for !cs.abandoned.Load() {
-		select {
-		case event := <-cs.input:
-			cs.write(event)
-		default:
-			return
-		}
-	}
-}
-
-// write writes the event with the lines queued behind it, a batch a write; a
-// batch a write fails is lost, as its lines would be one by one
-func (cs *ConsoleSink) write(event core.TransportEvent) {
-	for more := true; more && !cs.abandoned.Load(); {
-		var n int
-		cs.batch, n, event, more = sink.Batch(cs.batch, event, cs.input, cs.line)
-		if _, err := cs.output.Write(cs.batch); err != nil {
+		if _, err := cs.output.Write(batch); err != nil {
 			// A hung-up terminal or a full disk fails every write: the count
 			// keeps them, the log only a new error
 			cs.writeErrors.Add(uint64(n))
@@ -269,13 +246,14 @@ func (cs *ConsoleSink) write(event core.TransportEvent) {
 					"target", cs.config.Target,
 					"error", err)
 			}
-			continue
+			return true
 		}
 		cs.lastErr = ""
 		cs.totalProcessed.Add(uint64(n))
 		cs.lastProcessed.Store(time.Now())
-	}
-	cs.batch = sink.Kept(cs.batch)
+		return true
+	})
+	return more
 }
 
 // line appends the event's line as the console shows it: escaped on a

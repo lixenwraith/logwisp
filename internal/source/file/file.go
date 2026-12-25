@@ -65,7 +65,7 @@ type FileSource struct {
 	dirInfo os.FileInfo
 
 	// Application
-	subscribers []chan core.LogEntry
+	subscribers []*core.Queue[core.LogEntry]
 	watchers    map[string]*fileWatcher
 	logger      *log.Logger
 
@@ -94,14 +94,13 @@ func NewFileSourcePlugin(
 	}
 
 	fs := &FileSource{
-		id:          id,
-		proxy:       proxy,
-		config:      opts,
-		match:       regexp.MustCompile(globToRegex(opts.Pattern)),
-		subscribers: make([]chan core.LogEntry, 0),
-		watchers:    make(map[string]*fileWatcher),
-		ownSkipped:  make(map[string]bool),
-		logger:      logger,
+		id:         id,
+		proxy:      proxy,
+		config:     opts,
+		match:      regexp.MustCompile(globToRegex(opts.Pattern)),
+		watchers:   make(map[string]*fileWatcher),
+		ownSkipped: make(map[string]bool),
+		logger:     logger,
 	}
 	for _, f := range []*os.File{os.Stdout, os.Stderr} {
 		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
@@ -138,22 +137,23 @@ func (fs *FileSource) Capabilities() []core.Capability {
 	}
 }
 
-// Subscribe returns a channel for receiving log entries
-func (fs *FileSource) Subscribe() <-chan core.LogEntry {
+// Subscribe returns a queue the source publishes its entries to
+func (fs *FileSource) Subscribe() *core.Queue[core.LogEntry] {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	ch := make(chan core.LogEntry, 1000)
-	fs.subscribers = append(fs.subscribers, ch)
-	return ch
+	q := core.NewQueue[core.LogEntry](1000)
+	fs.subscribers = append(fs.subscribers, q)
+	return q
 }
 
 // Start begins the file monitoring loop
 func (fs *FileSource) Start() error {
 	fs.ctx, fs.cancel = context.WithCancel(context.Background())
 	fs.startTime = time.Now()
-	fs.wg.Add(1)
+	fs.wg.Add(2)
 	go fs.monitorLoop()
+	go fs.pollLoop()
 
 	fs.logger.Info("msg", "File source started",
 		"component", "file_source",
@@ -179,8 +179,8 @@ func (fs *FileSource) Stop() {
 	for _, w := range fs.watchers {
 		w.stop()
 	}
-	for _, ch := range fs.subscribers {
-		close(ch)
+	for _, q := range fs.subscribers {
+		q.Close()
 	}
 	fs.mu.Unlock()
 
@@ -253,6 +253,33 @@ func (fs *FileSource) monitorLoop() {
 				scan()
 			}
 		}
+	}
+}
+
+// pollLoop has every watcher look at its file each
+// core.FileWatcherPollInterval: one timer for the source, where one a file
+// woke a goroutine a file for nothing while the files were quiet
+func (fs *FileSource) pollLoop() {
+	defer fs.wg.Done()
+	ticker := time.NewTicker(core.FileWatcherPollInterval)
+	defer ticker.Stop()
+	var watchers []*fileWatcher
+	for {
+		select {
+		case <-fs.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		fs.mu.RLock()
+		for _, w := range fs.watchers {
+			watchers = append(watchers, w)
+		}
+		fs.mu.RUnlock()
+		for _, w := range watchers { // outside the lock: a poke stats the file
+			w.poke()
+		}
+		clear(watchers)
+		watchers = watchers[:0]
 	}
 }
 
@@ -422,24 +449,17 @@ func (fs *FileSource) cleanupWatchers(files []string) {
 // publish waits for every subscriber until Stop: a file can be read later, so
 // a full pipeline slows the reading instead of losing lines, as on stdin. The
 // wait holds no lock, so the scans go on meanwhile.
-func (fs *FileSource) publish(entry core.LogEntry) {
+func (fs *FileSource) publish(entries []core.LogEntry) {
 	fs.mu.RLock()
 	subscribers := fs.subscribers
 	fs.mu.RUnlock()
 
-	fs.totalEntries.Add(1)
-	fs.lastEntryTime.Store(entry.Time)
+	fs.totalEntries.Add(uint64(len(entries)))
+	fs.lastEntryTime.Store(entries[len(entries)-1].Time)
 
-	for _, ch := range subscribers {
-		select {
-		case ch <- entry: // first: a select with both ready picks at random
-			continue
-		default:
-		}
-		select {
-		case ch <- entry:
-		case <-fs.ctx.Done():
-			fs.droppedEntries.Add(1)
+	for _, q := range subscribers {
+		if !q.Put(fs.ctx.Done(), entries...) {
+			fs.droppedEntries.Add(uint64(len(entries)))
 		}
 	}
 }
@@ -447,15 +467,22 @@ func (fs *FileSource) publish(entry core.LogEntry) {
 // scanFile finds all files in the configured path that match the pattern,
 // sorted, as the directory may list them in any order
 func (fs *FileSource) scanFile() ([]string, error) {
-	root, err := fs.openDir()
-	if err != nil {
+	if _, err := fs.openDir(); err != nil {
 		return nil, err
 	}
-	d, err := root.Open(".")
+	// Listed by its path: the listing of a directory opened in a root stats
+	// every entry for its type, which this one's entries carry. The files
+	// still open in the root, so only the same directory's names are taken.
+	d, err := os.Open(fs.config.Directory)
 	if err != nil {
 		return nil, err
 	}
 	defer d.Close()
+	if info, err := d.Stat(); err != nil {
+		return nil, err
+	} else if !os.SameFile(info, fs.dirInfo) {
+		return nil, errors.New("the directory was replaced as it was listed")
+	}
 
 	// Read a part at a time: only the names that match are kept, so a scan
 	// holds those, not an entry for every file of the directory

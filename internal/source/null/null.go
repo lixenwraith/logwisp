@@ -26,7 +26,7 @@ type NullSource struct {
 	proxy   *session.Proxy
 	session *session.Session
 
-	subscribers []chan core.LogEntry
+	subscribers []*core.Queue[core.LogEntry]
 	logger      *log.Logger
 
 	done chan struct{}
@@ -46,11 +46,10 @@ func NewNullSourcePlugin(
 		return nil, err
 	}
 	ns := &NullSource{
-		id:          id,
-		proxy:       proxy,
-		subscribers: make([]chan core.LogEntry, 0),
-		done:        make(chan struct{}),
-		logger:      logger,
+		id:     id,
+		proxy:  proxy,
+		done:   make(chan struct{}),
+		logger: logger,
 	}
 
 	ns.session = proxy.CreateSession(
@@ -74,10 +73,10 @@ func (ns *NullSource) Capabilities() []core.Capability {
 	}
 }
 
-func (ns *NullSource) Subscribe() <-chan core.LogEntry {
-	ch := make(chan core.LogEntry, 1000)
-	ns.subscribers = append(ns.subscribers, ch)
-	return ch
+func (ns *NullSource) Subscribe() *core.Queue[core.LogEntry] {
+	q := core.NewQueue[core.LogEntry](1)
+	ns.subscribers = append(ns.subscribers, q)
+	return q
 }
 
 func (ns *NullSource) Start() error {
@@ -94,8 +93,8 @@ func (ns *NullSource) Stop() {
 	if ns.session != nil {
 		ns.proxy.RemoveSession(ns.session.ID)
 	}
-	for _, ch := range ns.subscribers {
-		close(ch)
+	for _, q := range ns.subscribers {
+		q.Close()
 	}
 	ns.logger.Debug("msg", "Null source stopped",
 		"component", "null_source",

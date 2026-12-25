@@ -49,7 +49,7 @@ type TCPSink struct {
 	listener net.Listener
 
 	// Application
-	input    chan core.TransportEvent
+	input    *core.Queue[core.TransportEvent]
 	logger   *log.Logger
 	refusals *netacl.Reporter
 
@@ -93,11 +93,11 @@ type TCPSink struct {
 }
 
 // tcpClient is a registered connection's bounded send queue.
-// send is written by the broadcast loop (non-blocking) and drained by the
-// writer goroutine; closed signals reader-detected disconnect, exited the
-// writer's end.
+// send is offered payloads by the broadcast loop, which never waits, and
+// drained by the writer goroutine; closed signals reader-detected disconnect,
+// exited the writer's end.
 type tcpClient struct {
-	send      chan []byte
+	send      *core.Queue[[]byte]
 	sessionID string
 	closed    chan struct{}
 	exited    chan struct{}
@@ -138,7 +138,7 @@ func NewTCPSinkPlugin(
 		config:       opts,
 		addr:         net.JoinHostPort(opts.Host, strconv.FormatInt(opts.Port, 10)),
 		network:      network,
-		input:        make(chan core.TransportEvent, opts.BufferSize),
+		input:        core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		done:         make(chan struct{}),
 		flush:        make(chan struct{}),
 		flushed:      make(chan struct{}),
@@ -180,8 +180,8 @@ func (t *TCPSink) Capabilities() []core.Capability {
 	return caps
 }
 
-// Input returns the channel for sending transport events
-func (t *TCPSink) Input() chan<- core.TransportEvent {
+// Input returns the queue transport events are offered to
+func (t *TCPSink) Input() *core.Queue[core.TransportEvent] {
 	return t.input
 }
 
@@ -403,7 +403,7 @@ func (t *TCPSink) handleConn(conn net.Conn, count int64) {
 
 	sess := t.proxy.CreateSession(remote, meta)
 	c := &tcpClient{
-		send:      make(chan []byte, t.config.ClientBufferSize),
+		send:      core.NewQueue[[]byte](int(t.config.ClientBufferSize)),
 		sessionID: sess.ID,
 		closed:    make(chan struct{}),
 		exited:    make(chan struct{}),
@@ -473,45 +473,34 @@ func (t *TCPSink) handleConn(conn net.Conn, count int64) {
 		t.proxy.UpdateActivity(sess.ID)
 		return true
 	}
-	// send writes data and all q holds behind it, a batch a write, each under
-	// the deadline by, or writeTimeout from its start; a payload with nothing
-	// queued behind it, or one that fills a batch alone, is written as it is
+	// send writes the payloads, a batch a write, each under the deadline by,
+	// or writeTimeout from its start
 	var buf []byte
-	send := func(data []byte, q <-chan []byte, by time.Time) bool {
-		for more := true; more; {
-			batch := data
-			more = false
-			if len(q) > 0 && len(batch) < core.SinkWriteBatchBytes {
-				buf, _, data, more = sink.Batch(buf, data, q, sink.Bytes)
-				batch = buf
-			}
+	send := func(payloads [][]byte, by time.Time) (ok bool) {
+		buf, ok = sink.Batches(buf, payloads, sink.Bytes, func(batch []byte, _ int) bool {
 			deadline := by
 			if deadline.IsZero() && t.writeTimeout > 0 {
 				deadline = time.Now().Add(t.writeTimeout)
 			}
-			if !write(batch, deadline) {
-				return false
-			}
-			if !more && len(q) > 0 {
-				data, more = <-q, true
-			}
-		}
-		buf = sink.Kept(buf)
-		return true
+			return write(batch, deadline)
+		})
+		return ok
 	}
+	var payloads [][]byte
 	for {
 		select {
-		case data := <-c.send:
-			if !send(data, c.send, time.Time{}) {
+		case <-c.send.Ready():
+			// All that is queued, so the queue has its room back for a burst
+			payloads, _ = c.send.Take(payloads[:0], 0)
+			ok := send(payloads, time.Time{})
+			clear(payloads)
+			if !ok {
 				return
 			}
 		case <-t.flushed:
 			// Nothing more will be queued: write the queue, then the tail
-			if len(c.send) > 0 && !send(<-c.send, c.send, t.flushBy) {
-				return
-			}
-			if tail := sink.Queue(t.tail); len(tail) > 0 {
-				send(<-tail, tail, t.flushBy)
+			if queued, _ := c.send.Take(nil, 0); send(queued, t.flushBy) {
+				send(t.tail, t.flushBy)
 			}
 			return
 		case <-c.closed:
@@ -526,6 +515,8 @@ func (t *TCPSink) handleConn(conn net.Conn, count int64) {
 // which shutdown closes on Stop and on context cancellation alike.
 func (t *TCPSink) broadcastLoop() {
 	defer t.wg.Done()
+	var events []core.TransportEvent
+	var payloads [][]byte
 	for {
 		select {
 		case <-t.flush: // first: a select with both ready picks at random
@@ -537,20 +528,28 @@ func (t *TCPSink) broadcastLoop() {
 		case <-t.flush:
 			t.flushInput()
 			return
-		case event := <-t.input:
-			t.totalProcessed.Add(1)
+		case <-t.input.Ready():
+			events, _ = t.input.Take(events[:0], core.BatchEntries)
+			payloads = payloads[:0]
+			for i := range events {
+				payloads = append(payloads, events[i].Payload)
+			}
+			clear(events)
+			if len(payloads) == 0 {
+				continue
+			}
+			t.totalProcessed.Add(uint64(len(payloads)))
 			t.lastProcessed.Store(time.Now())
 
 			t.clientsMu.Lock()
 			for _, c := range t.clients {
-				select {
-				case c.send <- event.Payload:
-				default:
-					// Slow client: drop its event, never stall siblings
-					t.droppedWrites.Add(1)
+				// Slow client: drop its events, never stall siblings
+				if !c.send.Offer(payloads...) {
+					t.droppedWrites.Add(uint64(len(payloads)))
 				}
 			}
 			t.clientsMu.Unlock()
+			clear(payloads)
 		}
 	}
 }

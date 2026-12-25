@@ -57,7 +57,7 @@ type HTTPChainSink struct {
 	auth *authz.Policy
 
 	client *http.Client
-	input  chan core.TransportEvent
+	input  *core.Queue[core.TransportEvent]
 	logger *log.Logger
 
 	// Batch state owned exclusively by run loop goroutine
@@ -154,7 +154,7 @@ func NewHTTPChainSinkPlugin(
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		input:      make(chan core.TransportEvent, opts.BufferSize),
+		input:      core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		done:       make(chan struct{}),
 		logger:     logger,
 		reqTimeout: time.Duration(opts.RequestTimeoutMS) * time.Millisecond,
@@ -196,8 +196,8 @@ func (t *HTTPChainSink) Capabilities() []core.Capability {
 	return caps
 }
 
-// Input returns the channel for sending transport events
-func (t *HTTPChainSink) Input() chan<- core.TransportEvent {
+// Input returns the queue transport events are offered to
+func (t *HTTPChainSink) Input() *core.Queue[core.TransportEvent] {
 	return t.input
 }
 
@@ -273,21 +273,26 @@ func (t *HTTPChainSink) runLoop(ctx context.Context) {
 	ticker := time.NewTicker(time.Duration(t.config.FlushIntervalMS) * time.Millisecond)
 	defer ticker.Stop()
 
+	var events []core.TransportEvent
+	take := func() bool {
+		events = sink.Take(t.input, events)
+		for _, event := range events {
+			if t.append(event) {
+				t.flush(ctx)
+			}
+		}
+		return len(events) > 0
+	}
 	for {
 		select {
 		case <-ticker.C:
 			if t.batchCount > 0 {
 				t.flush(ctx)
 			}
-		case event := <-t.input:
-			if t.append(event) {
-				t.flush(ctx)
-			}
+		case <-t.input.Ready():
+			take()
 		case <-t.done:
-			for len(t.input) > 0 {
-				if t.append(<-t.input) {
-					t.flush(ctx)
-				}
+			for take() {
 			}
 			if t.batchCount > 0 {
 				t.flush(ctx)

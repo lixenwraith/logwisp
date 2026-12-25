@@ -196,7 +196,7 @@ func TestLinkOverIPv6LoopbackWithTLS(t *testing.T) {
 		t.Fatalf("batch not delivered: %d request errors", sink.requestErrors.Load())
 	}
 	select {
-	case e := <-entries:
+	case e := <-testutil.Each(t, entries):
 		if e.Message != "over IPv6" {
 			t.Fatalf("message %q", e.Message)
 		}
@@ -235,7 +235,7 @@ func TestStopDeliversTheQueueWithinTheBound(t *testing.T) {
 		}
 		sink := created.(*HTTPChainSink)
 		for range n {
-			sink.Input() <- core.TransportEvent{Time: time.Now(), Payload: []byte("entry")}
+			sink.Input().Put(nil, core.TransportEvent{Time: time.Now(), Payload: []byte("entry")})
 		}
 		if err := sink.Start(t.Context()); err != nil {
 			t.Fatal(err)

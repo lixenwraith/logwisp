@@ -1,13 +1,13 @@
 github.com/lixenwraith/auth v0.10.0 h1:75wN7l0+72XGJXjfl/A1repGAJvZEQeLHyHBrjzl0yA=
 github.com/lixenwraith/auth v0.10.0/go.mod h1:BRktmpURDiOwu1fNz6U0k39heUZgyMr942lEn2QA6bI=
-github.com/lixenwraith/color v0.1.9 h1:NqL09rn2jg3bIF3L6nxi84+sW90iW79i81Up3TfphFk=
-github.com/lixenwraith/color v0.1.9/go.mod h1:L/I3Vxp6pqslAIzWyZGgKCm2lyStHCA4vKaUoMUm7bU=
+github.com/lixenwraith/color v0.3.0 h1:i5PwavfyiU+2Kg8KkML/nK/N1T8pZQXWqqfYqrBWx/k=
+github.com/lixenwraith/color v0.3.0/go.mod h1:L/I3Vxp6pqslAIzWyZGgKCm2lyStHCA4vKaUoMUm7bU=
 github.com/lixenwraith/config v0.8.1 h1:XNLqSYYZYFvdVh50/ew0sPpZIHLyTi37cJubDcOQLKE=
 github.com/lixenwraith/config v0.8.1/go.mod h1:JfuBpB085vCfTgjmUHI5UHFptM04T8o9jDETG/SElhc=
 github.com/lixenwraith/log v0.6.0 h1:TKlVkRe+0NFKEyEV4+/fPm0zIi67LLwq0TksXfTN6tw=
 github.com/lixenwraith/log v0.6.0/go.mod h1:EE8i5nSAW2yZBTytKuhdgehmgzrby6kW1k5DyH1SvBg=
-github.com/lixenwraith/terminal v0.12.0 h1:dr5LS6BHV2yB4bOM81PmXcYSVphBiANdA7RaFabSSZQ=
-github.com/lixenwraith/terminal v0.12.0/go.mod h1:gILVOwlrpnjQ8PT2xCXAUsrpM+9iskQzHTzRz+N2AA4=
+github.com/lixenwraith/terminal v0.38.0 h1:zjgBzCXE29u2b+MVgAkq6Xl+r8II6Gw2X/QsVlDYFVk=
+github.com/lixenwraith/terminal v0.38.0/go.mod h1:GaNg6ma7ACKD94B1MHgxU1nTLwyx/1TO/EZsyK3PQU0=
 github.com/lixenwraith/toml v0.13.0 h1:ucaM+FvejFtUOq+1cvyfvDX/Khl+hvZtTXZeyr1s3cs=
 github.com/lixenwraith/toml v0.13.0/go.mod h1:itcT/Vt5mwmX9KVGCMsWZr6vbU/JgZ24wV/I0J5cMt0=
 golang.org/x/crypto v0.61.0 h1:+NM0C+V6ik1W6g+IfnOCluS/oMe9xRcsUPWL5QRmLqU=

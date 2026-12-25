@@ -734,7 +734,7 @@ func TestTheChosenBlockKeepsItsTint(t *testing.T) {
 func TestSiteShadesStayApartIn256Colors(t *testing.T) {
 	l, shades := looks[terminal.ColorMode256], map[uint8]bool{}
 	for _, c := range []color.RGB{l.Text.Bg, l.Input.Bg, l.Selected.Bg} {
-		shades[terminal.RGBTo256(c)] = true
+		shades[color.RGBTo256(c)] = true
 	}
 	if len(shades) != 3 {
 		t.Errorf("%v", shades)

@@ -59,12 +59,13 @@ func TestBatchIsPublishedWholeOrNotAtAll(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != c.status || len(entries) != c.posted {
+		if resp.StatusCode != c.status || entries.Len() != c.posted {
 			t.Fatalf("%d-byte batch: status %d with %d entries published, want %d with %d",
-				len(c.body), resp.StatusCode, len(entries), c.status, c.posted)
+				len(c.body), resp.StatusCode, entries.Len(), c.status, c.posted)
 		}
-		for range c.posted {
-			if e := <-entries; !bytes.Contains([]byte("abc"), []byte(e.Message)) {
+		got, _ := entries.Take(nil, 0)
+		for _, e := range got {
+			if !bytes.Contains([]byte("abc"), []byte(e.Message)) {
 				t.Fatalf("published %q", e.Message)
 			}
 		}
@@ -93,15 +94,15 @@ func TestABatchThePipelineCannotTakeIsRefusedWhole(t *testing.T) {
 		src.handleIngest(rec, req)
 		return rec.Code
 	}
-	if code := post(3); code != http.StatusNoContent || len(entries) != 3 {
-		t.Fatalf("first batch: %d, %d queued", code, len(entries))
+	if code := post(3); code != http.StatusNoContent || entries.Len() != 3 {
+		t.Fatalf("first batch: %d, %d queued", code, entries.Len())
 	}
-	if code := post(2); code != http.StatusServiceUnavailable || len(entries) != 3 {
-		t.Fatalf("a batch with no room: %d, %d queued", code, len(entries))
+	if code := post(2); code != http.StatusServiceUnavailable || entries.Len() != 3 {
+		t.Fatalf("a batch with no room: %d, %d queued", code, entries.Len())
 	}
-	<-entries
-	if code := post(2); code != http.StatusNoContent || len(entries) != 4 || src.droppedEntries.Load() != 0 {
-		t.Fatalf("once there is room: %d, %d queued, %d dropped", code, len(entries), src.droppedEntries.Load())
+	entries.Take(nil, 1)
+	if code := post(2); code != http.StatusNoContent || entries.Len() != 4 || src.droppedEntries.Load() != 0 {
+		t.Fatalf("once there is room: %d, %d queued, %d dropped", code, entries.Len(), src.droppedEntries.Load())
 	}
 }
 
@@ -225,7 +226,7 @@ func TestSessionIsOneAddressAndIdentity(t *testing.T) {
 }
 
 // A batch whose handler outlives Stop is refused with 503, which the sink
-// retries, instead of being sent on a closed subscriber channel
+// retries, instead of being offered to a closed subscriber queue
 func TestBatchAfterStopIsRefused(t *testing.T) {
 	manager := session.NewManager(time.Hour)
 	t.Cleanup(manager.Stop)
@@ -241,7 +242,7 @@ func TestBatchAfterStopIsRefused(t *testing.T) {
 	req.Header.Set(chain.HeaderProtocol, strconv.Itoa(chain.ProtocolVersion))
 	rec := httptest.NewRecorder()
 	src.handleIngest(rec, req)
-	if _, open := <-entries; open || rec.Code != http.StatusServiceUnavailable {
+	if got, more := entries.Take(nil, 0); len(got) > 0 || more || rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status %d after Stop, want %d with nothing published", rec.Code, http.StatusServiceUnavailable)
 	}
 }

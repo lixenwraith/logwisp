@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lixenwraith/logwisp/internal/session"
+	"github.com/lixenwraith/logwisp/internal/testutil"
 
 	"github.com/lixenwraith/log"
 )
@@ -67,7 +68,8 @@ func TestBurstIsAdmittedUpToMaxConnections(t *testing.T) {
 }
 
 // A full pipeline stalls the link instead of dropping its entries: TCP
-// carries the wait back to the sink, and each arrives once there is room
+// carries the wait back to the sink, and each arrives once there is room.
+// What one read gave is queued whole, so the queue fills with the first.
 func TestAFullPipelineStallsTheLink(t *testing.T) {
 	probe, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -97,12 +99,15 @@ func TestAFullPipelineStallsTheLink(t *testing.T) {
 	defer conn.Close()
 	conn.Write([]byte(`{"logwisp":1,"node":"edge"}` + "\n" + strings.Repeat(`{"msg":"m"}`+"\n", 3)))
 	time.Sleep(200 * time.Millisecond)
-	if n := src.droppedEntries.Load(); n != 0 || len(entries) != 1 {
-		t.Fatalf("a full queue: %d dropped, %d queued", n, len(entries))
+	conn.Write([]byte(strings.Repeat(`{"msg":"m"}`+"\n", 3)))
+	time.Sleep(200 * time.Millisecond)
+	if n := src.droppedEntries.Load(); n != 0 || entries.Len() != 3 {
+		t.Fatalf("a full queue: %d dropped, %d queued", n, entries.Len())
 	}
-	for i := range 3 {
+	arrived := testutil.Each(t, entries)
+	for i := range 6 {
 		select {
-		case <-entries:
+		case <-arrived:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("entry %d did not arrive once there was room", i)
 		}

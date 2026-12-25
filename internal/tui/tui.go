@@ -6,7 +6,6 @@
 package tui
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -47,6 +46,7 @@ var modes = map[string][]terminal.ColorMode{
 // and nothing runs once Run returns.
 func Run(c *compose.Composition, color string, runner Runner) (Result, error) {
 	t := terminal.New(modes[color]...)
+	t.SetSignalMode(false) // onSignals takes them, to stop what runs first
 	if err := t.Init(); err != nil {
 		return Result{}, err
 	}
@@ -55,7 +55,15 @@ func Run(c *compose.Composition, color string, runner Runner) (Result, error) {
 		return Result{}, err
 	}
 	a := newApp(c, looks[t.ColorMode()], fontFor(terminal.DetectColorMode()))
-	a.live = newRun(runner, func() { t.PostEvent(terminal.Event{Type: terminal.EventKey, Key: terminal.KeyNone}) })
+	// A tick wakes the poll and, once the terminal is gone, the wait below
+	ticks := make(chan struct{}, 1)
+	a.live = newRun(runner, func() {
+		t.PostEvent(terminal.Event{Type: terminal.EventKey, Key: terminal.KeyNone})
+		select {
+		case ticks <- struct{}{}:
+		default:
+		}
+	})
 	defer a.live.close()
 	defer a.live.onSignals()()
 	if runner != nil {
@@ -63,19 +71,26 @@ func Run(c *compose.Composition, color string, runner Runner) (Result, error) {
 	}
 	w, h := t.Size()
 	cells := make([]terminal.Cell, w*h)
+	gone := false
 	for !a.done {
+		if gone { // every poll would answer at once: what runs stops on the ticks alone
+			<-ticks
+			a.tick()
+			continue
+		}
 		a.paint(cells, w, h)
 		t.Flush(cells, w, h)
 		switch ev := t.PollEvent(); ev.Type {
 		case terminal.EventResize:
 			w, h = ev.Width, ev.Height
 			cells = make([]terminal.Cell, w*h)
-		case terminal.EventClosed:
-			return Result{}, errors.New("the terminal closed")
-		case terminal.EventError:
+		case terminal.EventError, terminal.EventClosed:
 			// The terminal hung up without SIGHUP: no key comes after a
 			// failed read, so stop what runs and leave as SIGHUP does
-			a.leave(Result{})
+			gone = true
+			if !a.live.leaving {
+				a.leave(Result{})
+			}
 		default:
 			a.handle(ev)
 		}
@@ -278,7 +293,7 @@ func (a *app) canvasKey(ev terminal.Event) {
 		a.note = "choose a filter with " + a.font.enter + " to delete it"
 	case is(ev, terminal.KeyNone, "d") && ok:
 		a.edit(a.comp.Remove(a.pi, n))
-	case is(ev, terminal.KeySpace, " ") && ok:
+	case is(ev, terminal.KeyNone, " ") && ok:
 		a.switchStage(n)
 	case is(ev, terminal.KeyNone, "JK"):
 		a.note = "J and K move a filter: " + a.font.enter + " on filters, then on one"

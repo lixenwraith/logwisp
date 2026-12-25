@@ -92,13 +92,16 @@ instance of a single type fails, naming both pipelines.
 
 ### Entry lifecycle
 
-1. **Source** produces a `core.LogEntry` and publishes it to every subscriber
-   channel it has handed out; the pipeline subscribes before the source
-   starts. Publication is non-blocking for the random source: a full
-   subscriber channel increments its `dropped_entries` counter. The others
-   hold back: the console and file sources read later, the `tcp_chain` source
-   stops reading a link and the `http_chain` source refuses a batch with a
-   retryable `503`, so the edge holds what the relay cannot take.
+1. **Source** produces `core.LogEntry` values and publishes them, a batch at
+   a time, to the queue of every subscriber; the pipeline subscribes before
+   the source starts. A batch is what one read gave, 256 entries at most. A
+   queue under its limit takes a batch whole, so it holds one batch past its
+   limit at most, and a full one refuses a batch whole. The random source
+   does not wait: a full subscriber queue adds the batch to its
+   `dropped_entries` counter. The others hold back: the console and file
+   sources read later, the `tcp_chain` source stops reading a link and the
+   `http_chain` source refuses a batch with a retryable `503`, so the edge
+   holds what the relay cannot take.
 2. **Flow** applies, in order: rate limit → filter chain → formatter. A rate
    limit or filter drop, or a format failure, ends the entry's life and
    increments `flow.total_dropped`, a filter's also `flow.total_filtered`.
@@ -110,8 +113,8 @@ instance of a single type fails, naming both pipelines.
    sinks are all chain sinks, which send the entry, skips the formatter
    unless a viewer's tap shows the payload: its events carry the entry
    alone, and `flow.total_formatted` does not count them.
-4. **Dispatch** sends the event to every sink's input channel with a
-   non-blocking send, except to a sink declaring `CapBackpressure`.
+4. **Dispatch** offers a batch's events to every sink's input queue without
+   waiting, except to a sink declaring `CapBackpressure`.
 
 A heartbeat joins at step 4: the flow writes it in its format with a
 structured `Entry`, and the pipeline offers it to the tap and dispatches it,
@@ -139,20 +142,20 @@ structured entry rather than shipping whatever text the local formatter chose.
 The drop policy is not configurable: **never block**, except where waiting
 loses nothing. Each stage drops and counts instead of waiting:
 
-- Source → subscriber: a full channel drops the entry; source
+- Source → subscriber: a full queue drops the batch; source
   `dropped_entries`. Every source but random waits instead, or, as
   `http_chain`, refuses a batch for its sink to retry.
 - Flow: the rate limiter, a filter rejection or a format failure drops it;
   `flow.total_dropped`.
-- Pipeline → sink: a full sink input drops it for that sink only; the sink's
-  `dropped_entries` in the pipeline's `sinks`, summed as the pipeline's
+- Pipeline → sink: a full sink input drops the batch for that sink only; the
+  sink's `dropped_entries` in the pipeline's `sinks`, summed as the pipeline's
   `total_dropped_by_sink`, and shown on the sink's node by `lw --tui` while
   it runs. A sink declaring `core.CapBackpressure` makes dispatch wait
   instead; `Stop` ends the wait. The console sink does, so a filter loses no
   line to a slow reader and its pipeline runs at the reader's pace, and so do
   the null, http and tcp sinks, whose own loops wait on nothing.
-- TCP/HTTP sink → client queue: a full queue drops it for that client only;
-  sink `dropped_writes`.
+- TCP/HTTP sink → client queue: a full queue drops the batch for that client
+  only; sink `dropped_writes`.
 - Flow → tap: a full tap drops the record, copying nothing, which the live
   view counts as "screen missed". It copies the first 16 KiB of a longer
   message, fields or payload and 256 bytes of a level, source or node, so a
@@ -160,6 +163,11 @@ loses nothing. Each stage drops and counts instead of waiting:
   the view shows them. The screen's tap is full at 1024 records or 4 MiB of
   their text, four ticks of what the view reads, so long lines queue no more
   than it shows.
+
+A full queue's reader gets one turn to empty it before a batch is dropped,
+and a sink or a client's writer takes all that is queued at once. A burst
+larger than the queue can still outrun it: see
+[Buffers](operations.md#buffers).
 
 The chain sinks are the deliberate exceptions. The `tcp_chain` sink holds a
 line across reconnects until it is written or the sink stops (shutdown or
@@ -172,6 +180,8 @@ rather than as silent data loss inside the sink.
 ## Concurrency Model
 
 - One goroutine per source drains that source's subscription and feeds the flow.
+- Entries cross between goroutines a batch at a time (`core.Queue`): a lock a
+  batch, where a channel takes one an entry.
 - A pipeline's sources format at once: the formatter keeps no state between
   entries, and each record is built in pooled scratch.
 - Each network sink runs one broadcast/broker goroutine plus, per connection, a
@@ -188,10 +198,11 @@ rather than as silent data loss inside the sink.
 `Pipeline.Stop` is ordered so in-flight data drains:
 
 1. Release dispatch waits on backpressure sinks; stop all sources
-   concurrently, each closing its subscriber channels. From the release on,
+   concurrently, each closing its subscriber queues. From the release on,
    a backpressure sink with room still takes each entry in flight, and one
    that is full drops it (`total_dropped_by_sink`) instead of waiting.
-2. Wait for the run loop, which ends when every subscription channel closes.
+2. Wait for the run loop, which ends when every subscription queue is closed
+   and empty.
 3. Stop all sinks concurrently: the file sink writes its queue; the console
    sink writes its own within 2 s, as nothing interrupts a write to a
    stalled stdout; network sinks deliver theirs within `sink.FlushBound`,
@@ -348,7 +359,7 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
 ## Resource Management
 
 - Every buffer is bounded; the drop-not-block policy keeps memory flat under
-  load.
+  load. A queue grows as it fills, to its limit and one batch.
 - `max_connections` caps connections on the `tcp` sink and the `tcp_chain`
   source, and streams on the `http` sink. Each takes its slot before the
   check, so a burst cannot over-admit.
@@ -371,8 +382,42 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
   session-manager lock, which the network plugins and the console and random
   sources read as entries pass to find the session whose activity they
   refresh.
+- Entries cross from a source to the pipeline, and on to each sink, in
+  batches of up to 256 (`core.Queue`), where v0.47.3 passed each through
+  channels. CPU seconds, user and system, for 1M lines of 120 bytes, the
+  median of three to five runs on four cores (Go 1.27.5, linux/amd64):
+
+  ```
+                                        v0.47.3   v0.48.0
+  lw < file, raw to stdout                 2.25      1.07
+  lw --format json                         3.19      1.60
+  lw --color always                        3.93      2.80
+  file source, raw, null sink              2.75      0.96
+  file source, txt, null sink              3.06      1.48
+  file source, envelope lines, json       11.2       7.1
+  tcp sink, eight clients                  4.87      2.19
+  ```
+
+  The tcp sink's resident memory in that run fell from 53 to 22 MiB. A line
+  costs two allocations as before, its text and its payload. An envelope
+  line whose strings hold no escape is no longer decoded: half of what its
+  row gained, and 22 allocations a line where there were 26.
+- A burst larger than a queue that drops still loses a part to it, as
+  before. Bursts of twice the default queue, share delivered: a `tcp_chain`
+  sink 90% on both versions and an
+  `http_chain` sink 82% (60% on v0.47.3), fed 2000 lines every 100 ms; a
+  `tcp` sink's clients 82 to 94% (87 to 93%), fed 500 lines every 10 ms.
 - File tailing detects new content within roughly 100 ms (fixed poll), while
   `check_interval_ms` governs how quickly a *newly created* file is noticed.
+  One loop per source polls its files: a stat each, and a watcher is woken
+  only for a file that changed. A scan lists the directory without a stat an
+  entry. Share of one core while every followed file is quiet, same machine:
+
+  ```
+                v0.47.3   v0.48.0
+  100 files        1.9%      1.1%
+  1000 files      18%        4.8%
+  ```
 - `http_chain` trades latency for efficiency: entries wait up to
   `flush_interval_ms` (default 1 s) before a batch is sent.
 - Scale out with more pipelines per process, more sinks per pipeline, or more

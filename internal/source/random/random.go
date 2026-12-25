@@ -31,7 +31,7 @@ type RandomSource struct {
 
 	config *config.RandomSourceOptions
 
-	subscribers []chan core.LogEntry
+	subscribers []*core.Queue[core.LogEntry]
 	logger      *log.Logger
 	rng         *rand.Rand
 	mu          sync.RWMutex
@@ -58,14 +58,13 @@ func NewRandomSourcePlugin(
 	}
 
 	rs := &RandomSource{
-		id:          id,
-		proxy:       proxy,
-		config:      opts,
-		subscribers: make([]chan core.LogEntry, 0),
-		done:        make(chan struct{}),
-		cancel:      make(chan struct{}),
-		logger:      logger,
-		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
+		id:     id,
+		proxy:  proxy,
+		config: opts,
+		done:   make(chan struct{}),
+		cancel: make(chan struct{}),
+		logger: logger,
+		rng:    rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 
 	rs.session = proxy.CreateSession(
@@ -94,12 +93,12 @@ func (rs *RandomSource) Capabilities() []core.Capability {
 	}
 }
 
-func (rs *RandomSource) Subscribe() <-chan core.LogEntry {
+func (rs *RandomSource) Subscribe() *core.Queue[core.LogEntry] {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	ch := make(chan core.LogEntry, 1000)
-	rs.subscribers = append(rs.subscribers, ch)
-	return ch
+	q := core.NewQueue[core.LogEntry](1000)
+	rs.subscribers = append(rs.subscribers, q)
+	return q
 }
 
 func (rs *RandomSource) Start() error {
@@ -123,8 +122,8 @@ func (rs *RandomSource) Stop() {
 	}
 
 	rs.mu.Lock()
-	for _, ch := range rs.subscribers {
-		close(ch)
+	for _, q := range rs.subscribers {
+		q.Close()
 	}
 	rs.mu.Unlock()
 
@@ -283,10 +282,8 @@ func (rs *RandomSource) publish(entry core.LogEntry) {
 	rs.totalEntries.Add(1)
 	rs.lastEntryTime.Store(entry.Time)
 
-	for _, ch := range rs.subscribers {
-		select {
-		case ch <- entry:
-		default:
+	for _, q := range rs.subscribers {
+		if !q.Offer(entry) {
 			rs.droppedEntries.Add(1)
 		}
 	}

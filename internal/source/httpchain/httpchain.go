@@ -56,7 +56,7 @@ type HTTPChainSource struct {
 	config  *config.HTTPChainSourceOptions
 	network string
 
-	subscribers []chan core.LogEntry
+	subscribers []*core.Queue[core.LogEntry]
 	server      *http.Server
 	logger      *log.Logger
 	refusals    *netacl.Reporter
@@ -75,7 +75,7 @@ type HTTPChainSource struct {
 	sessionsMu sync.Mutex
 
 	mu      sync.RWMutex
-	stopped bool // under mu: set before the subscriber channels close
+	stopped bool // under mu: set before the subscriber queues close
 	// publishing makes a batch's check for room and its publishing one step,
 	// so batches checked at once cannot each take the room the other counted
 	publishing sync.Mutex
@@ -121,18 +121,17 @@ func NewHTTPChainSourcePlugin(
 	}
 
 	s := &HTTPChainSource{
-		id:          id,
-		proxy:       proxy,
-		config:      opts,
-		network:     network,
-		subscribers: make([]chan core.LogEntry, 0),
-		sessions:    make(map[string]string),
-		logger:      logger,
-		refusals:    refusals,
-		tlsConfig:   tlsCfg,
-		auth:        authPolicy,
-		acl:         aclPolicy,
-		budget:      math.MaxInt64,
+		id:        id,
+		proxy:     proxy,
+		config:    opts,
+		network:   network,
+		sessions:  make(map[string]string),
+		logger:    logger,
+		refusals:  refusals,
+		tlsConfig: tlsCfg,
+		auth:      authPolicy,
+		acl:       aclPolicy,
+		budget:    math.MaxInt64,
 	}
 	if opts.MaxBodyBytes <= math.MaxInt64/bodiesInFlight {
 		s.budget = bodiesInFlight * opts.MaxBodyBytes
@@ -165,12 +164,12 @@ func (s *HTTPChainSource) Capabilities() []core.Capability {
 	return caps
 }
 
-func (s *HTTPChainSource) Subscribe() <-chan core.LogEntry {
+func (s *HTTPChainSource) Subscribe() *core.Queue[core.LogEntry] {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ch := make(chan core.LogEntry, s.config.BufferSize)
-	s.subscribers = append(s.subscribers, ch)
-	return ch
+	q := core.NewQueue[core.LogEntry](int(s.config.BufferSize))
+	s.subscribers = append(s.subscribers, q)
+	return q
 }
 
 // Start binds the listener and serves the ingest endpoint
@@ -224,7 +223,7 @@ func (s *HTTPChainSource) Start() error {
 	return nil
 }
 
-// Stop shuts down the server, sessions, and subscriber channels
+// Stop shuts down the server, sessions, and subscriber queues
 func (s *HTTPChainSource) Stop() {
 	if s.server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), HTTPChainServerShutdownTimeout)
@@ -244,8 +243,8 @@ func (s *HTTPChainSource) Stop() {
 
 	s.mu.Lock()
 	s.stopped = true
-	for _, ch := range s.subscribers {
-		close(ch)
+	for _, q := range s.subscribers {
+		q.Close()
 	}
 	s.mu.Unlock()
 
@@ -375,7 +374,7 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A handler can outlive Stop's bound: past it the channels are closed, and
+	// A handler can outlive Stop's bound: past it the queues are closed, and
 	// a 503 sends the batch to the sink's next attempt
 	s.mu.RLock()
 	if s.stopped {
@@ -402,6 +401,7 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	accepted := 0
 	var entry core.LogEntry
+	entries := make([]core.LogEntry, 0, min(lines, core.BatchEntries))
 	for line := range bytes.Lines(body) {
 		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte{'\n'}), []byte{'\r'})
 		if len(line) == 0 {
@@ -412,9 +412,13 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 			s.parseErrors.Add(1)
 			continue
 		}
-		s.publish(entry)
 		accepted++
+		if entries = append(entries, entry); len(entries) == core.BatchEntries {
+			s.publish(entries)
+			entries = entries[:0]
+		}
 	}
+	s.publish(entries)
 	s.publishing.Unlock()
 	s.mu.RUnlock()
 	s.proxy.UpdateActivity(s.sessionFor(remoteHost, connNode, netacl.ContextPeerAddr(r.Context()), r.TLS, ident))
@@ -509,24 +513,25 @@ func (s *HTTPChainSource) sessionFor(remoteHost, node, peer string, cs *tls.Conn
 // room reports whether every subscriber's queue takes n entries more, or
 // could never hold them; s.mu is held for reading, s.publishing locked
 func (s *HTTPChainSource) room(n int) bool {
-	for _, ch := range s.subscribers {
-		if free := cap(ch) - len(ch); free < n && n <= cap(ch) {
+	for _, q := range s.subscribers {
+		if free := q.Limit() - q.Len(); free < n && n <= q.Limit() {
 			return false
 		}
 	}
 	return true
 }
 
-// publish sends a log entry to all subscribers; s.mu is held for reading
-func (s *HTTPChainSource) publish(entry core.LogEntry) {
-	s.totalEntries.Add(1)
-	s.lastEntryTime.Store(entry.Time)
+// publish queues entries for all subscribers; s.mu is held for reading
+func (s *HTTPChainSource) publish(entries []core.LogEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	s.totalEntries.Add(uint64(len(entries)))
+	s.lastEntryTime.Store(entries[len(entries)-1].Time)
 
-	for _, ch := range s.subscribers {
-		select {
-		case ch <- entry:
-		default:
-			s.droppedEntries.Add(1)
+	for _, q := range s.subscribers {
+		if !q.Offer(entries...) {
+			s.droppedEntries.Add(uint64(len(entries)))
 		}
 	}
 }

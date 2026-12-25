@@ -4,10 +4,10 @@ go 1.27.4
 
 require (
 	github.com/lixenwraith/auth v0.10.0
-	github.com/lixenwraith/color v0.1.9
+	github.com/lixenwraith/color v0.3.0
 	github.com/lixenwraith/config v0.8.1
 	github.com/lixenwraith/log v0.6.0
-	github.com/lixenwraith/terminal v0.12.0
+	github.com/lixenwraith/terminal v0.38.0
 	github.com/lixenwraith/toml v0.13.0
 	golang.org/x/term v0.49.0
 )

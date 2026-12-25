@@ -47,7 +47,7 @@ type TCPChainSink struct {
 	// Authorization: mtls pins the downstream server's identity; scram logs this sink in
 	auth *authz.Policy
 
-	input  chan core.TransportEvent
+	input  *core.Queue[core.TransportEvent]
 	logger *log.Logger
 
 	// conn and the backoff state are owned exclusively by the run loop goroutine.
@@ -61,8 +61,8 @@ type TCPChainSink struct {
 	dialTimeout   time.Duration
 	writeTimeout  time.Duration
 	enc           *chain.Encoder
+	events        []core.TransportEvent // those being written, reused
 	batch         []byte
-	skipped       int // entries of the batch being built that line dropped
 
 	done      chan struct{}
 	wg        sync.WaitGroup
@@ -125,7 +125,7 @@ func NewTCPChainSinkPlugin(
 		network:      network,
 		tlsConfig:    tlsCfg,
 		auth:         authPolicy,
-		input:        make(chan core.TransportEvent, opts.BufferSize),
+		input:        core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		done:         make(chan struct{}),
 		logger:       logger,
 		dialTimeout:  time.Duration(opts.DialTimeoutMS) * time.Millisecond,
@@ -168,8 +168,8 @@ func (t *TCPChainSink) Capabilities() []core.Capability {
 	return caps
 }
 
-// Input returns the channel for sending transport events
-func (t *TCPChainSink) Input() chan<- core.TransportEvent {
+// Input returns the queue transport events are offered to
+func (t *TCPChainSink) Input() *core.Queue[core.TransportEvent] {
 	return t.input
 }
 
@@ -251,48 +251,38 @@ func (t *TCPChainSink) runLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.done:
-			for len(t.input) > 0 {
-				if !t.forward(ctx, <-t.input) {
+			for t.input.Len() > 0 {
+				if !t.forward(ctx) {
 					return
 				}
 			}
 			return
-		case event := <-t.input:
-			if !t.forward(ctx, event) {
+		case <-t.input.Ready():
+			if !t.forward(ctx) {
 				return
 			}
 		}
 	}
 }
 
-// forward writes event and what is queued behind it, up to
-// core.SinkWriteBatchBytes a write; false once shutdown ends the delivery
-func (t *TCPChainSink) forward(ctx context.Context, event core.TransportEvent) bool {
-	for {
-		var n int
-		var more bool
-		t.skipped = 0
-		t.batch, n, event, more = sink.Batch(t.batch, event, t.input, t.line)
-		if more && event.Entry.Time.IsZero() {
-			t.synthesized.Add(^uint64(0)) // counted again as the next batch's first
+// forward writes the events queued, core.SinkWriteBatchBytes a write; false
+// once shutdown ends the delivery
+func (t *TCPChainSink) forward(ctx context.Context) (ok bool) {
+	t.events = sink.Take(t.input, t.events)
+	t.batch, ok = sink.Batches(t.batch, t.events, t.line, func(batch []byte, n int) bool {
+		if !t.deliver(ctx, batch) {
+			return false
 		}
-		if n -= t.skipped; n > 0 {
-			if !t.deliver(ctx, t.batch) {
-				return false
-			}
-			t.totalProcessed.Add(uint64(n))
-			t.lastProcessed.Store(time.Now())
-			t.proxy.UpdateActivity(t.session.ID)
-		}
-		t.batch = sink.Kept(t.batch)
-		if !more {
-			return true
-		}
-	}
+		t.totalProcessed.Add(uint64(n))
+		t.lastProcessed.Store(time.Now())
+		t.proxy.UpdateActivity(t.session.ID)
+		return true
+	})
+	return ok
 }
 
-// line appends event's line to dst: Batch's add. An entry json cannot encode,
-// or whose line a source would refuse, is dropped
+// line appends event's line to dst: Batches' add. An entry json cannot
+// encode, or whose line a source would refuse, is dropped
 func (t *TCPChainSink) line(dst []byte, event core.TransportEvent) []byte {
 	entry, synthesized := chain.EntryFromEvent(event, t.node, t.id)
 	if synthesized {
@@ -300,7 +290,6 @@ func (t *TCPChainSink) line(dst []byte, event core.TransportEvent) []byte {
 	}
 	line, err := t.enc.Append(dst, entry)
 	if err != nil {
-		t.skipped++
 		if errors.Is(err, chain.ErrEntryTooLong) {
 			t.oversized.Add(1)
 		} else {

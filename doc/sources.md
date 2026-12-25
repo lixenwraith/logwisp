@@ -5,9 +5,11 @@ as a `[[pipelines.plugin_sources]]` entry with an `id`, a `type`, and a
 type-specific `config` table. Registered types: `file`, `console`, `random`,
 `null`, `tcp_chain`, `http_chain`.
 
-Publication is non-blocking for the `random` source: a full subscriber
-channel drops the entry and counts it in `dropped_entries`. That channel holds
-`buffer_size` entries, or 1000 on a source without that option. The others
+A source publishes its entries a batch at a time, what one read gave and 256
+at most. The `random` source does not wait: a full subscriber queue drops the
+batch and counts it in `dropped_entries`. That queue is full at `buffer_size`
+entries, or 1000 on a source without that option, and holds one batch past
+that at most. The others
 hold back instead: `console` and `file` read later, `tcp_chain` stops reading
 a link, so TCP stalls the sink, which holds its line, and `http_chain`
 refuses a batch it has no room for with a `503` the sink retries. A full
@@ -162,7 +164,7 @@ buffer_size = 1000
 
 Option, as type and default:
 
-- `buffer_size` (int, `1000`): subscriber channel depth.
+- `buffer_size` (int, `1000`): subscriber queue depth.
 
 Lines:
 - Each line is one entry, its terminator (`\n` or `\r\n`) removed; the
@@ -279,7 +281,7 @@ Options, each as type and default:
   `acl.allow`. The listener keeps to its family
   ([Networking](networking.md#address-family)).
 - `port` (int, required): listen port, 1–65535.
-- `buffer_size` (int, `1000`): subscriber channel depth.
+- `buffer_size` (int, `1000`): subscriber queue depth.
 - `max_connections` (int, `0`): concurrent connection cap; `0` = unlimited.
 - `read_timeout_ms` (int, `300000`): time a connection may pass with nothing
   arriving, 5 minutes; `0` = none. An edge idle that long is disconnected and
@@ -376,7 +378,7 @@ Options, each as type and default:
 - `ingest_path` (string, `/ingest`): endpoint path; it starts with `/`, is
   clean (no `//`, `.` or `..` segment) and holds none of `{`, `}`, `%`, `?`,
   `#`, and `/auth` is reserved for the login.
-- `buffer_size` (int, `1000`): subscriber channel depth.
+- `buffer_size` (int, `1000`): subscriber queue depth.
 - `max_body_bytes` (int, `8388608`): per-request body cap (8 MiB), and about
   what a request holds in memory while its entries are published.
   The bodies being read at once are bounded together at 64 times this, in

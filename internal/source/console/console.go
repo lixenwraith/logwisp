@@ -1,7 +1,7 @@
 package console
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -28,58 +28,114 @@ func init() {
 }
 
 // One reader serves the process: after a reload the new source continues
-// where the old one stopped, and no line is read twice. The channel holds 16
-// lines, so the reader need not wait for a hand-off per line, and a busy
-// pipeline still stops the reading of stdin, not its lines.
-var (
-	stdinOnce  sync.Once
-	stdinLines chan string
-	stdinErr   error // set before stdinLines closes
-)
+// where the old one stopped, and no line is read twice or lost. The reader
+// hands over the lines of a read at once and waits for them to be taken, so
+// a busy pipeline stops the reading of stdin, not its lines.
+var stdin struct {
+	once    sync.Once
+	batches chan []string
+	spare   chan []string // batches published, for the reader to fill again
+	err     error         // set before batches closes
 
-func lines() <-chan string {
-	stdinOnce.Do(func() {
-		stdinLines = make(chan string, 16)
+	turn   sync.Mutex // held by the source whose read loop runs
+	unread []string   // lines the source before took and could not publish; turn's
+}
+
+func lines() <-chan []string {
+	stdin.once.Do(func() {
+		stdin.batches, stdin.spare = make(chan []string), make(chan []string, 2)
 		go func() {
-			stdinErr = readLines(os.Stdin, stdinLines)
-			close(stdinLines)
+			stdin.err = readLines(os.Stdin, stdin.batches, stdin.spare)
+			close(stdin.batches)
 		}()
 	})
-	return stdinLines
+	return stdin.batches
 }
 
 // readLines sends r's lines without their terminator (\n or \r\n), the last
-// one too when unterminated, until the end of input. A line longer than
+// one too when unterminated, until the end of input: those a read completes
+// together, core.BatchEntries at most. A line longer than
 // core.MaxLogEntryBytes continues in the next one.
-func readLines(r io.Reader, out chan<- string) error {
-	br := bufio.NewReaderSize(r, 64*1024)
-	var line []byte
-	for {
-		chunk, err := br.ReadSlice('\n')
-		line = append(line, chunk...)
-		for len(line) > core.MaxLogEntryBytes {
-			out <- string(line[:core.MaxLogEntryBytes])
-			line = append(line[:0], line[core.MaxLogEntryBytes:]...)
+func readLines(r io.Reader, out chan<- []string, spare <-chan []string) error {
+	const chunk = 64 << 10
+	buf := make([]byte, 0, chunk) // what is read, from a line's start
+	var batch []string
+	flush := func() {
+		if len(batch) > 0 {
+			out <- batch
+			batch = nil
 		}
-		switch {
-		case errors.Is(err, bufio.ErrBufferFull):
-			continue
-		case err == nil:
-			line = line[:len(line)-1]
-			if n := len(line); n > 0 && line[n-1] == '\r' {
-				line = line[:n-1]
+	}
+	line := func(b []byte) {
+		if batch == nil {
+			select {
+			case batch = <-spare:
+			default:
+				batch = make([]string, 0, core.BatchEntries)
 			}
 		}
-		if len(line) > 0 || err == nil {
-			out <- string(line)
+		if batch = append(batch, string(b)); len(batch) == core.BatchEntries {
+			flush()
 		}
-		line = line[:0]
+	}
+	for {
+		if len(buf) == cap(buf) { // a long line: room to read on
+			buf = append(make([]byte, 0, 2*cap(buf)), buf...)
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		at := 0
+		for {
+			i := bytes.IndexByte(buf[at:], '\n')
+			end := len(buf) // without its newline yet: what a line holds so far
+			if i >= 0 {
+				end = at + i
+			}
+			for end-at > core.MaxLogEntryBytes {
+				line(buf[at : at+core.MaxLogEntryBytes])
+				at += core.MaxLogEntryBytes
+			}
+			if i < 0 {
+				break
+			}
+			if end > at && buf[end-1] == '\r' {
+				line(buf[at : end-1])
+			} else {
+				line(buf[at:end])
+			}
+			at = end + 1
+		}
+		if err != nil && len(buf) > at {
+			line(buf[at:])
+			at = len(buf)
+		}
+		flush()
+		if rest := len(buf) - at; rest == 0 && cap(buf) > chunk {
+			buf = make([]byte, 0, chunk) // a long line's buffer is not kept
+		} else {
+			buf = buf[:copy(buf, buf[at:])]
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err
 		}
+	}
+}
+
+// next is the lines to publish next: those the source before left, or the
+// reader's; false at the end of input, or once done closes
+func next(done <-chan struct{}) ([]string, bool) {
+	if batch := stdin.unread; batch != nil {
+		stdin.unread = nil
+		return batch, true
+	}
+	select {
+	case batch, ok := <-lines():
+		return batch, ok
+	case <-done:
+		return nil, false
 	}
 }
 
@@ -94,7 +150,7 @@ type ConsoleSource struct {
 	config *config.ConsoleSourceOptions
 
 	// Application
-	subscribers []chan core.LogEntry
+	subscribers []*core.Queue[core.LogEntry]
 	logger      *log.Logger
 
 	// Runtime
@@ -122,12 +178,11 @@ func NewConsoleSourcePlugin(
 	}
 
 	cs := &ConsoleSource{
-		id:          id,
-		proxy:       proxy,
-		config:      opts,
-		subscribers: make([]chan core.LogEntry, 0),
-		done:        make(chan struct{}),
-		logger:      logger,
+		id:     id,
+		proxy:  proxy,
+		config: opts,
+		done:   make(chan struct{}),
+		logger: logger,
 	}
 
 	// Create session
@@ -153,11 +208,11 @@ func (s *ConsoleSource) Capabilities() []core.Capability {
 	}
 }
 
-// Subscribe returns a channel for receiving log entries.
-func (s *ConsoleSource) Subscribe() <-chan core.LogEntry {
-	ch := make(chan core.LogEntry, s.config.BufferSize)
-	s.subscribers = append(s.subscribers, ch)
-	return ch
+// Subscribe returns a queue the source publishes its entries to
+func (s *ConsoleSource) Subscribe() *core.Queue[core.LogEntry] {
+	q := core.NewQueue[core.LogEntry](int(s.config.BufferSize))
+	s.subscribers = append(s.subscribers, q)
+	return q
 }
 
 // Start begins reading from the standard input.
@@ -166,7 +221,7 @@ func (s *ConsoleSource) Start() error {
 		return nil // stopped first
 	}
 	s.startTime = time.Now()
-	go s.readLoop(lines())
+	go s.readLoop()
 
 	// Update session activity
 	s.proxy.UpdateActivity(s.session.ID)
@@ -182,8 +237,8 @@ func (s *ConsoleSource) Start() error {
 func (s *ConsoleSource) Stop() {
 	s.stopOnce.Do(func() { close(s.done) })
 	if s.begun.CompareAndSwap(false, true) {
-		for _, ch := range s.subscribers {
-			close(ch)
+		for _, q := range s.subscribers {
+			q.Close()
 		}
 	}
 
@@ -213,67 +268,82 @@ func (s *ConsoleSource) GetStats() source.SourceStats {
 }
 
 // readLoop publishes stdin's lines until Stop or the end of input, then
-// closes the subscriber channels: it is their only sender.
-func (s *ConsoleSource) readLoop(lines <-chan string) {
+// closes the subscribers' queues: it is their only publisher. Lines it took
+// and Stop kept it from publishing are left to the next source's loop.
+func (s *ConsoleSource) readLoop() {
+	stdin.turn.Lock()
+	defer stdin.turn.Unlock()
 	defer func() {
-		for _, ch := range s.subscribers {
-			close(ch)
+		for _, q := range s.subscribers {
+			q.Close()
 		}
 	}()
+	var entries []core.LogEntry
 	for {
+		batch, ok := next(s.done)
 		select {
 		case <-s.done:
+			stdin.unread = batch
 			return
-		case line, ok := <-lines:
-			if !ok {
-				s.ended.Store(true)
-				if stdinErr != nil {
-					s.logger.Error("msg", "Failed to read standard input",
-						"component", "console_source",
-						"instance_id", s.id,
-						"error", stdinErr)
-				}
-				s.logger.Info("msg", "Standard input ended",
+		default:
+		}
+		if !ok {
+			s.ended.Store(true)
+			if stdin.err != nil {
+				s.logger.Error("msg", "Failed to read standard input",
 					"component", "console_source",
-					"instance_id", s.id)
-				return
+					"instance_id", s.id,
+					"error", stdin.err)
 			}
+			s.logger.Info("msg", "Standard input ended",
+				"component", "console_source",
+				"instance_id", s.id)
+			return
+		}
+		entries = entries[:0]
+		for _, line := range batch {
 			if line == "" {
 				continue
 			}
-			s.proxy.UpdateActivity(s.session.ID)
-			entry := core.LogEntry{
+			entries = append(entries, core.LogEntry{
 				Time:    time.Now(),
 				Source:  "console",
 				Message: line,
 				Level:   source.ExtractLogLevel(line),
 				RawSize: int64(len(line)),
-			}
-			if !s.publish(entry) {
-				return
-			}
+			})
+		}
+		s.proxy.UpdateActivity(s.session.ID)
+		if !s.publish(entries) {
+			stdin.unread = batch
+			return
+		}
+		clear(entries) // the lines are the subscribers' now
+		clear(batch)
+		select {
+		case stdin.spare <- batch[:0]:
+		default:
 		}
 	}
 }
 
 // publish waits for every subscriber: stdin is pulled, so a full pipeline
-// slows the reading instead of losing lines. False when stopped meanwhile.
-func (s *ConsoleSource) publish(entry core.LogEntry) bool {
-	s.totalEntries.Add(1)
-	s.lastEntryTime.Store(entry.Time)
-
-	for _, ch := range s.subscribers {
-		select {
-		case ch <- entry: // first: a select with both ready picks at random
+// slows the reading instead of losing lines. False when Stop came before the
+// first subscriber took the entries; a later one then counts them dropped.
+func (s *ConsoleSource) publish(entries []core.LogEntry) bool {
+	if len(entries) == 0 {
+		return true
+	}
+	for i, q := range s.subscribers {
+		if q.Put(s.done, entries...) {
 			continue
-		default:
 		}
-		select {
-		case ch <- entry:
-		case <-s.done:
-			s.droppedEntries.Add(1)
+		if i == 0 {
 			return false
 		}
+		s.droppedEntries.Add(uint64(len(entries)))
 	}
+	s.totalEntries.Add(uint64(len(entries)))
+	s.lastEntryTime.Store(entries[len(entries)-1].Time)
 	return true
 }

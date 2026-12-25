@@ -12,9 +12,10 @@ Dispatch waits for a `console` sink, so a slow reader paces the whole pipeline,
 sibling sinks included. It waits for the `null`, `http` and `tcp` sinks too,
 which wait on nothing: `null` discards at once, and `http` and `tcp` drop an
 entry only for a client whose queue is full. Any other sink whose input queue
-is full drops the event for itself only, counted as its `dropped_entries` in
-the pipeline's statistics and summed as the pipeline's
-`total_dropped_by_sink`.
+is full drops the events offered, for itself only, counted as its
+`dropped_entries` in the pipeline's statistics and summed as the pipeline's
+`total_dropped_by_sink`. Events are offered a batch at a time, 256 at most: a
+queue under its `buffer_size` takes a batch whole, and a full one none of it.
 
 The `console`, `file`, `http`, `tcp` and `tcp_chain` sinks write what is
 queued at once: whole entries, up to 4 KiB a write (a longer entry goes alone),
@@ -303,7 +304,7 @@ Options, each as type and default:
   and cover the connected frame, every write of entries, and the idle comment.
 - Every stream gets an SSE comment every 15 s. It refreshes the client's
   session and is how a peer that stopped reading is noticed.
-- A client whose send queue is full has that event dropped
+- A client whose send queue is full has the events offered it dropped
   (`dropped_writes`); it is not disconnected. A `dropped_writes` that rises while
   no client is behind is a burst larger than `client_buffer_size`, not
   backpressure: size the queue at or above whatever burst the pipeline's

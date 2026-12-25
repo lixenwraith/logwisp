@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lixenwraith/logwisp/internal/core"
 	"github.com/lixenwraith/logwisp/internal/source"
@@ -59,7 +60,8 @@ type fileWatcher struct {
 	directory    string                   // the file's path, for logs and stats
 	dir          *atomic.Pointer[os.Root] // the source's directory, which the file opens in
 	name         string                   // the file's name in it
-	callback     func(core.LogEntry)
+	callback     func([]core.LogEntry)    // takes the entries of a read, core.BatchEntries at most
+	batch        []core.LogEntry          // those read and not yet handed over; watch's
 	raw          bool
 	position     int64
 	size         int64
@@ -74,21 +76,23 @@ type fileWatcher struct {
 	entriesRead  atomic.Uint64
 	lastReadTime core.AtomicTime
 	logger       *log.Logger
-	failed       string      // the last check's error, "" for none; watch's
-	tail         []byte      // the lines before position (lastLines), set with it under mu
-	seen         os.FileInfo // the file as the last check found it, held's while there is one; watch's
-	holds        int         // checks waited for the file to settle, or for held to stop growing; watch's
-	held         *os.File    // the file inode is, open from the check that judged it; watch's
-	tailSize     int64       // the file's size when its last line, unterminated, was last seen to grow; watch's
-	tailWaits    int         // checks since, up to settleChecks; watch's
-	taken        bool        // another watcher goes on reading inode from where this one got; under mu
+	failed       string                      // the last check's error, "" for none; watch's
+	tail         []byte                      // the lines before position (lastLines), set with it under mu
+	seen         os.FileInfo                 // the file as the last check found it, held's while there is one; watch's
+	holds        int                         // checks waited for the file to settle, or for held to stop growing; watch's
+	held         *os.File                    // the file inode is, open from the check that judged it; watch's
+	tailSize     int64                       // the file's size when its last line, unterminated, was last seen to grow; watch's
+	tailWaits    int                         // checks since, up to settleChecks; watch's
+	taken        bool                        // another watcher goes on reading inode from where this one got; under mu
+	wake         chan struct{}               // the source's poll, or stop: time for a check
+	quiet        atomic.Pointer[os.FileInfo] // the file as a check left it, read to its end; nil while there is more to do
 	// how far another watcher of the source read a file (FileSource.othersOf)
 	others func(*os.File, os.FileInfo) (int64, bool)
 }
 
 // newFileWatcher creates a new watcher for the file at path in dir.
 // A start position of 0 reads an existing file whole; -1 seeks to its end.
-func newFileWatcher(dir *atomic.Pointer[os.Root], directory string, raw, fromStart bool, callback func(core.LogEntry), logger *log.Logger) *fileWatcher {
+func newFileWatcher(dir *atomic.Pointer[os.Root], directory string, raw, fromStart bool, callback func([]core.LogEntry), logger *log.Logger) *fileWatcher {
 	position := int64(-1)
 	if fromStart {
 		position = 0
@@ -101,16 +105,16 @@ func newFileWatcher(dir *atomic.Pointer[os.Root], directory string, raw, fromSta
 		raw:       raw,
 		position:  position,
 		logger:    logger,
+		wake:      make(chan struct{}, 1),
 		others:    func(*os.File, os.FileInfo) (int64, bool) { return 0, false },
 	}
 	return w
 }
 
 // watch follows the file until ctx ends or stop: it finds where to start,
-// again each check until the file opens, then reads what the file gains
+// again each check until the file opens, then reads what the file gains. A
+// check runs when the source's poll finds the file changed, or not yet quiet.
 func (w *fileWatcher) watch(ctx context.Context) error {
-	ticker := time.NewTicker(core.FileWatcherPollInterval)
-	defer ticker.Stop()
 	defer func() {
 		if w.held != nil {
 			w.held.Close()
@@ -127,12 +131,32 @@ func (w *fileWatcher) watch(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-w.wake:
 			if w.isStopped() {
 				return nil
 			}
 		}
 	}
+}
+
+// poke has watch run a check, unless the file is as the last one left it,
+// read to its end: a quiet file costs the source's poll one stat, and its
+// watcher no wake
+func (w *fileWatcher) poke() {
+	if seen := w.quiet.Load(); seen != nil {
+		if info, err := w.dir.Load().Stat(w.name); err == nil && unchanged(info, *seen) {
+			return
+		}
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+// unchanged reports whether info is the file seen, with its size and time
+func unchanged(info, seen os.FileInfo) bool {
+	return os.SameFile(info, seen) && info.Size() == seen.Size() && info.ModTime().Equal(seen.ModTime())
 }
 
 // note logs a check's failure as it starts or changes, not every check; the
@@ -147,6 +171,10 @@ func (w *fileWatcher) stop() {
 	w.mu.Lock()
 	w.stopped = true
 	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (w *fileWatcher) getInfo() WatcherInfo {
@@ -171,6 +199,7 @@ func (w *fileWatcher) getInfo() WatcherInfo {
 // file lacking the last line read that still changes is held up to
 // settleChecks, so a slow rewrite is judged once written.
 func (w *fileWatcher) checkFile() error {
+	w.quiet.Store(nil)
 	info, err := w.dir.Load().Stat(w.name)
 	if w.held != nil && (err != nil || !os.SameFile(info, w.seen)) {
 		// The name left the file being read: a rotation renamed or removed it,
@@ -211,7 +240,7 @@ func (w *fileWatcher) checkFile() error {
 			return err
 		}
 	}
-	size, same := info.Size(), w.seen != nil && os.SameFile(info, w.seen) && info.Size() == w.seen.Size() && info.ModTime().Equal(w.seen.ModTime())
+	size, same := info.Size(), w.seen != nil && unchanged(info, w.seen)
 	w.seen = info
 
 	w.mu.Lock()
@@ -219,6 +248,7 @@ func (w *fileWatcher) checkFile() error {
 	w.size, w.modTime = size, info.ModTime()
 	w.mu.Unlock()
 	if same && pos >= size && w.holds == 0 {
+		w.quiet.Store(&info)
 		return nil
 	}
 
@@ -333,11 +363,24 @@ func (w *fileWatcher) read(file *os.File, size int64, left, flush bool) (bool, e
 		entry := w.parseLine(line)
 		entry.RawSize = int64(len(line))
 
-		w.callback(entry)
-		w.entriesRead.Add(1)
-		w.lastReadTime.Store(time.Now())
+		if w.batch = append(w.batch, entry); len(w.batch) == core.BatchEntries {
+			w.send()
+		}
 	}
+	w.send()
 	return true, scanner.Err()
+}
+
+// send hands over the entries read
+func (w *fileWatcher) send() {
+	if len(w.batch) == 0 {
+		return
+	}
+	w.callback(w.batch)
+	w.entriesRead.Add(uint64(len(w.batch)))
+	w.lastReadTime.Store(time.Now())
+	clear(w.batch) // the lines are the subscribers' now
+	w.batch = w.batch[:0]
 }
 
 // rotated counts a rotation and says so, in lw's log and to the pipeline
@@ -347,12 +390,12 @@ func (w *fileWatcher) rotated() {
 	seq := w.rotationSeq
 	w.mu.Unlock()
 
-	w.callback(core.LogEntry{
+	w.callback([]core.LogEntry{{
 		Time:    time.Now(),
-		Source:  filepath.Base(w.directory),
+		Source:  w.name,
 		Level:   "INFO",
 		Message: fmt.Sprintf("Log rotation detected (#%d): the file starts anew", seq),
-	})
+	}})
 	w.logger.Info("msg", "Log rotation detected",
 		"component", "file_watcher",
 		"directory", w.directory,
@@ -598,7 +641,7 @@ func (w *fileWatcher) parseLine(line string) core.LogEntry {
 	if w.raw {
 		return core.LogEntry{
 			Time:    time.Now(),
-			Source:  filepath.Base(w.directory),
+			Source:  w.name,
 			Level:   source.ExtractLogLevel(line),
 			Message: line,
 		}
@@ -610,7 +653,7 @@ func (w *fileWatcher) parseLine(line string) core.LogEntry {
 
 	return core.LogEntry{
 		Time:    time.Now(),
-		Source:  filepath.Base(w.directory),
+		Source:  w.name,
 		Level:   source.ExtractLogLevel(line),
 		Message: line,
 	}
@@ -622,70 +665,108 @@ func (w *fileWatcher) parseLine(line string) core.LogEntry {
 // kept here. The keys are read first: zap, slog and logrus lines carry others
 // and cost no decode.
 func (w *fileWatcher) parseJSON(line string) (core.LogEntry, bool) {
-	if !envelopeKeys(line) {
+	vals, ok := envelope(line)
+	if !ok {
 		return core.LogEntry{}, false
 	}
-	var env struct {
-		Time   json.RawMessage `json:"time"`
-		Level  string          `json:"level"`
-		Msg    string          `json:"msg"`
-		Fields json.RawMessage `json:"fields"`
+	entry := core.LogEntry{Time: time.Now(), Source: w.name}
+	// Strings without an escape are the line's own bytes, and fields are
+	// kept as written once they are valid: no decode. Any other line is
+	// decoded whole, which also refuses what the reading of its keys passed.
+	ts, plainTime := plainString(vals[0])
+	level, plainLevel := plainString(vals[1])
+	msg, plainMsg := plainString(vals[2])
+	var fields json.RawMessage
+	if vals[3] != "" {
+		fields = json.RawMessage(vals[3])
 	}
-	if json.Unmarshal([]byte(line), &env) != nil {
-		return core.LogEntry{}, false
-	}
-	entry := core.LogEntry{Time: time.Now(), Source: filepath.Base(w.directory), Level: env.Level, Message: env.Msg, Fields: env.Fields}
-	var ts string
-	if env.Time != nil && json.Unmarshal(env.Time, &ts) == nil {
-		// A zero time would mark an event without its entry, which a chain
-		// sink rebuilds from the payload
-		if t, err := time.Parse(time.RFC3339Nano, ts); err == nil && !t.IsZero() {
-			entry.Time = t
+	if plainTime && plainLevel && plainMsg && (fields == nil || json.Valid(fields)) {
+		entry.Level, entry.Message, entry.Fields = level, msg, fields
+	} else {
+		var env struct {
+			Time   json.RawMessage `json:"time"`
+			Level  string          `json:"level"`
+			Msg    string          `json:"msg"`
+			Fields json.RawMessage `json:"fields"`
+		}
+		if json.Unmarshal([]byte(line), &env) != nil {
+			return core.LogEntry{}, false
+		}
+		entry.Level, entry.Message, entry.Fields = env.Level, env.Msg, env.Fields
+		if ts = ""; env.Time != nil {
+			_ = json.Unmarshal(env.Time, &ts) // a time that is no string is none
 		}
 	}
+	// A zero time would mark an event without its entry, which a chain sink
+	// rebuilds from the payload
+	if t, err := time.Parse(time.RFC3339Nano, ts); err == nil && !t.IsZero() {
+		entry.Time = t
+	}
 	return entry, true
+}
+
+// plainString is the text of a JSON string that holds it as it is, with no
+// escape, control byte or invalid UTF-8; an absent value is the empty string
+func plainString(v string) (string, bool) {
+	if v == "" {
+		return "", true
+	}
+	if len(v) < 2 || v[0] != '"' {
+		return "", false
+	}
+	v = v[1 : len(v)-1]
+	ascii := true
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c < ' ' || c == '\\' {
+			return "", false
+		}
+		ascii = ascii && c < utf8.RuneSelf
+	}
+	return v, ascii || utf8.ValidString(v)
 }
 
 // envelopeNames are the keys parseJSON keeps
 var envelopeNames = [...]string{"time", "level", "msg", "fields"}
 
-// envelopeKeys reports whether line is an object of envelopeNames alone, each
-// at most once. It reads valid JSON exactly; whatever else it passes, the
-// decode refuses.
-func envelopeKeys(line string) bool {
+// envelope gives the value of each of envelopeNames as line writes it, "" for
+// one it lacks, when line is an object of those keys alone, each at most
+// once, with nothing after it. It reads valid JSON exactly; a line that is
+// not may pass, with values that are not either.
+func envelope(line string) (vals [len(envelopeNames)]string, ok bool) {
 	if len(line) == 0 || line[0] != '{' {
-		return false
+		return vals, false
 	}
-	var seen [len(envelopeNames)]bool
 	for i := 1; ; i++ { // i++ steps past each comma
 		if i = jsonSpace(line, i); i >= len(line) || line[i] != '"' {
-			return false // {} too, an envelope of nothing
+			return vals, false // {} too, an envelope of nothing
 		}
 		end := jsonValueEnd(line, i)
 		if end < 0 {
-			return false
+			return vals, false
 		}
 		name := line[i+1 : end-1]
 		if strings.IndexByte(name, '\\') >= 0 {
 			var unquoted string
 			if json.Unmarshal([]byte(line[i:end]), &unquoted) != nil {
-				return false
+				return vals, false
 			}
 			name = unquoted
 		}
 		k := slices.Index(envelopeNames[:], name)
-		if k < 0 || seen[k] {
-			return false
+		if k < 0 || vals[k] != "" {
+			return vals, false
 		}
-		seen[k] = true
 		if i = jsonSpace(line, end); i >= len(line) || line[i] != ':' {
-			return false
+			return vals, false
 		}
-		if i = jsonValueEnd(line, jsonSpace(line, i+1)); i < 0 {
-			return false
+		start := jsonSpace(line, i+1)
+		if i = jsonValueEnd(line, start); i < 0 {
+			return vals, false
 		}
+		vals[k] = line[start:i]
 		if i = jsonSpace(line, i); i >= len(line) || line[i] != ',' {
-			return i < len(line) && line[i] == '}'
+			return vals, i < len(line) && line[i] == '}' && jsonSpace(line, i+1) == len(line)
 		}
 	}
 }
