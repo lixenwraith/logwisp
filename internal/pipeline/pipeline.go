@@ -1,8 +1,8 @@
 // Package pipeline runs one pipeline: its sources through the flow to its
 // sinks, which start before the sources and stop after them. A full sink drops
-// its events, counted for it, unless it declares core.CapBackpressure or their
-// source asks what became of them (core.Receipt): then dispatch waits. A tap
-// copies what the flow decides to a viewer; SetFlow swaps the flow live.
+// its events, counted for it, unless it declares core.CapBackpressure: then
+// dispatch waits. A source that asks is told what became of its entries
+// (core.Receipt). A tap copies what the flow decides to a viewer.
 package pipeline
 
 import (
@@ -100,7 +100,7 @@ func (o *outlet) tell() {
 		"sink", o.id,
 		"dropped", o.untold,
 		"dropped_in_all", o.dropped.Load(),
-		"hint", "raise its buffer_size, or have a chain sink wait: on_full = \"wait\"")
+		"hint", "raise its buffer_size, or have the sink wait: on_full = \"wait\"")
 	o.due, o.untold, o.told = nil, 0, time.Now()
 }
 
@@ -446,28 +446,35 @@ func (p *Pipeline) SetFlow(cfg *config.FlowConfig, f *flow.Flow) {
 }
 
 // dispatch offers the events to every sink. A full sink drops them, counted
-// for it alone, so it cannot stall its siblings, except a backpressure sink,
-// which is waited for until Stop: one with room still takes them then. Events
-// whose source asks after them wait at any sink: it can send them later, and a
-// drop would have it send them to the others again. A sink that cannot say what
-// became of them has done with them at the hand-over.
+// for it alone, so it cannot stall its siblings, unless it asks to be waited
+// for (core.CapBackpressure), until Stop. Where a peer waits to hear of them, a
+// sink that can say is waited for until the peer gives up, and is then told
+// lost. A sink that cannot say has done with them at the hand-over.
 func (p *Pipeline) dispatch(events []core.TransportEvent) {
 	if len(events) == 0 {
 		return
 	}
-	asked := core.Share(events, len(p.outlets))
+	asked, until := core.Share(events, len(p.outlets))
 	for _, o := range p.outlets {
-		taken := false
-		if input := o.sink.Input(); o.backpressure || asked {
+		input, taken := o.sink.Input(), false
+		answers := o.confirms && !until.IsZero()
+		switch {
+		case answers:
+			taken = input.PutBy(p.halt, until, events...)
+		case o.backpressure:
 			taken = input.Put(p.halt, events...)
-		} else {
+		default:
 			taken = input.Offer(events...)
 		}
-		if !taken && !asked {
+		switch {
+		case taken && o.confirms: // the sink settles them
+		case taken:
+			core.Settle(events, true)
+		case asked && (answers || o.backpressure): // not dropped: sent again
+			core.Settle(events, false)
+		default:
 			o.drop(len(events))
-		}
-		if asked && !(taken && o.confirms) {
-			core.Settle(events, taken)
+			core.Settle(events, true)
 		}
 	}
 }

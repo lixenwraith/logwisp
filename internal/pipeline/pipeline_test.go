@@ -545,17 +545,17 @@ func TestReleasedDispatchStillFillsASinkWithRoom(t *testing.T) {
 
 // What becomes of an entry whose source asks is told for every sink: left out by
 // a filter it is done with, a sink that can say settles it, another has it at
-// the hand-over. A full sink of either kind is waited for, none is dropped, and
-// what a stop cuts off is lost.
+// the hand-over. A full sink drops it, counted, and that is the end of it too;
+// one that asks to be waited for is, and what a stop cuts off there is lost.
 func TestASourceIsToldWhatBecameOfItsEntries(t *testing.T) {
-	says, plain := &slowSink{in: queue(1)}, &fullSink{in: queue(2)}
+	says, plain, waits := &fullSink{in: queue(1)}, &fullSink{in: queue(2)}, &slowSink{in: queue(5)}
 	cfg := &config.FlowConfig{Filters: []config.FilterConfig{{Type: "exclude", Patterns: []string{"^noise$"}}}}
 	f, err := flow.NewFlow(cfg, log.NewLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Pipeline{Config: &config.PipelineConfig{}, halt: make(chan struct{}),
-		outlets: []*outlet{{sink: says, confirms: true}, {sink: plain}}}
+	p := &Pipeline{Config: &config.PipelineConfig{}, halt: make(chan struct{}), outlets: []*outlet{
+		{sink: says, confirms: true, logger: log.NewLogger()}, {sink: plain, logger: log.NewLogger()}, {sink: waits, backpressure: true}}}
 	p.flow.Store(f)
 	q := core.NewQueue[core.LogEntry](10)
 	answers := make(chan string, 10)
@@ -598,19 +598,43 @@ func TestASourceIsToldWhatBecameOfItsEntries(t *testing.T) {
 	core.Settle(got[2:], true)
 	want("c true")
 	want("d true")
-	// Both sinks full: what comes next waits, and is lost once the stop ends that
+	// The two that do not wait are full: they drop what comes, which nobody sends again
 	says.in.Put(nil, core.TransportEvent{})
+	publish("dropped")
+	want("dropped true")
+	// The one that waits is full too now: what comes waits, and is lost at the stop
 	publish("cut")
 	time.Sleep(20 * time.Millisecond)
 	if len(answers) != 0 {
-		t.Fatalf("answered %q at a full sink", <-answers)
+		t.Fatalf("answered %q at a full sink that waits", <-answers)
 	}
 	close(p.halt)
 	q.Close()
 	<-ended
 	want("cut false")
-	if a, b := p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load(); a+b != 0 {
-		t.Fatalf("%d and %d entries counted as dropped", a, b)
+	if a, b, c := p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load(), p.outlets[2].dropped.Load(); a != 2 || b != 2 || c != 0 {
+		t.Fatalf("%d, %d and %d entries counted as dropped, want 2, 2 and none", a, b, c)
+	}
+}
+
+// Where a peer waits for the answer, a full sink that can say is waited for as
+// long as the peer waits and no longer, and its entries are then lost, not
+// dropped: the peer sends them again. One that cannot say drops them at once.
+func TestAPeerIsWaitedForNoLongerThanItWaits(t *testing.T) {
+	says, plain := &fullSink{in: queue(0)}, &fullSink{in: queue(0)}
+	p := &Pipeline{halt: make(chan struct{}), outlets: []*outlet{{sink: says, confirms: true}, {sink: plain, logger: log.NewLogger()}}}
+	answer := make(chan bool, 1)
+	const wait = 100 * time.Millisecond
+	r := core.NewReceipt(new(core.Run), 1, func(delivered bool) { answer <- delivered })
+	r.Until = time.Now().Add(wait)
+	start := time.Now()
+	p.dispatch([]core.TransportEvent{{Entry: core.LogEntry{Receipt: r}}})
+	if took := time.Since(start); took < wait || took > 50*wait {
+		t.Fatalf("dispatch waited %v at a full sink, for a peer that waits %v", took, wait)
+	}
+	if delivered := <-answer; delivered || p.outlets[0].dropped.Load() != 0 || p.outlets[1].dropped.Load() != 1 {
+		t.Fatalf("delivered %v; %d dropped for the sink that can say, %d for the one that cannot",
+			delivered, p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load())
 	}
 }
 

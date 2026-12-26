@@ -83,7 +83,7 @@ type HTTPChainSource struct {
 	inFlight atomic.Int64 // bytes of the bodies read and not answered yet
 	budget   int64        // what inFlight may reach
 
-	asks bool // a sink of the pipeline says what became of its entries, see Ask
+	asks bool // batches are answered once the sinks that can say have them, see Ask
 
 	startTime        time.Time
 	totalEntries     atomic.Uint64
@@ -145,6 +145,7 @@ func NewHTTPChainSourcePlugin(
 		"host", opts.Host,
 		"port", opts.Port,
 		"ingest_path", opts.IngestPath,
+		"confirm", opts.Confirm,
 		"tls", tlsCfg != nil,
 		"mtls", tlsCfg != nil && tlsCfg.ClientAuth == tls.RequireAndVerifyClientCert,
 		"auth", authPolicy.Describe(),
@@ -175,8 +176,8 @@ func (s *HTTPChainSource) Subscribe() *core.Queue[core.LogEntry] {
 }
 
 // Ask has a batch answered 204 only once the sinks that can say have written or
-// delivered it; before, it was once the pipeline took it
-func (s *HTTPChainSource) Ask() { s.asks = true }
+// delivered it, where confirm is set; else once the pipeline's queue took it
+func (s *HTTPChainSource) Ask() { s.asks = s.config.Confirm }
 
 // Start binds the listener and serves the ingest endpoint
 func (s *HTTPChainSource) Start() error {
@@ -380,11 +381,16 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The body is whole: its deadline would end the request while the sinks write
-	http.NewResponseController(w).SetReadDeadline(time.Time{})
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.config.ConfirmTimeoutMS)*time.Millisecond)
-	defer cancel()
+	ctx := r.Context()
+	if s.asks {
+		// The body is whole: its deadline would end the request while the sinks write
+		http.NewResponseController(w).SetReadDeadline(time.Time{})
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(s.config.ConfirmTimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
 	accepted, receipt, answer, refusal := s.ingest(ctx, body, connNode, trustEntryNode)
+	held.release() // the entries are copies: a batch waiting for its answer holds none of the bound
 	if refusal == "" && receipt != nil {
 		select {
 		case delivered := <-answer:
@@ -409,33 +415,38 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 }
 
 // ingest publishes a batch's entries, or says why it gets a 503, which the sink
-// answers by sending it again. When a sink can say what becomes of them they
-// carry a receipt, whose answer comes once all are written or one is lost.
+// answers by sending it again. Where the source confirms they carry a receipt,
+// whose answer comes once all are written or one is lost. Only a batch larger
+// than the queue waits for room, until ctx ends, and under no lock.
 func (s *HTTPChainSource) ingest(ctx context.Context, body []byte, connNode string, trustEntryNode bool) (accepted int, receipt *core.Receipt, answer <-chan bool, refusal string) {
 	// A handler can outlive Stop's bound: past it the queues are closed
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.stopped {
+	stopped, subscribers := s.stopped, s.subscribers
+	s.mu.RUnlock()
+	if stopped {
 		return 0, nil, nil, "the source is stopping"
 	}
-	// A batch the pipeline cannot take whole is refused, so the edge holds it.
-	// One larger than the queue is taken as it fits: as room comes when the
-	// sinks answer for it, else as much as there is
 	lines := bytes.Count(body, []byte{'\n'})
 	if len(body) > 0 && body[len(body)-1] != '\n' {
 		lines++
 	}
-	s.publishing.Lock()
-	defer s.publishing.Unlock()
-	if ctx.Err() != nil || !s.room(lines) {
-		return 0, nil, nil, "the pipeline is full"
+	// A batch the pipeline cannot take whole is refused, so the edge holds it.
+	// One larger than the queue is taken as it fits: as room comes where its
+	// sender hears what became of it, else as much as there is
+	waits := s.asks && !fits(subscribers, lines)
+	if !waits {
+		s.publishing.Lock()
+		defer s.publishing.Unlock()
+		if !room(subscribers, lines) {
+			return 0, nil, nil, "the pipeline is full"
+		}
 	}
 	if s.asks {
 		done := make(chan bool, 1)
 		answer = done
 		// One is this function's, so that no answer comes before all are published
 		receipt = core.NewReceipt(new(core.Run), 1, func(delivered bool) { done <- delivered })
-		receipt.Urgent = true
+		receipt.Until, _ = ctx.Deadline()
 		defer receipt.Settle(1, true)
 	}
 	var entry core.LogEntry
@@ -453,11 +464,11 @@ func (s *HTTPChainSource) ingest(ctx context.Context, body []byte, connNode stri
 		accepted++
 		entry.Receipt = receipt
 		if entries = append(entries, entry); len(entries) == core.BatchEntries {
-			s.publish(ctx, entries, receipt)
+			s.publish(ctx, subscribers, entries, receipt, waits)
 			entries = entries[:0]
 		}
 	}
-	s.publish(ctx, entries, receipt)
+	s.publish(ctx, subscribers, entries, receipt, waits)
 	return accepted, receipt, answer, ""
 }
 
@@ -478,7 +489,11 @@ func (b *heldBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (b *heldBody) release() { b.s.inFlight.Add(-b.n) }
+// release frees the body's share of the bound, once
+func (b *heldBody) release() {
+	b.s.inFlight.Add(-b.n)
+	b.n = 0
+}
 
 // handleAuth runs one step of a SCRAM login and logs its outcome
 func (s *HTTPChainSource) handleAuth(w http.ResponseWriter, r *http.Request) {
@@ -544,10 +559,10 @@ func (s *HTTPChainSource) sessionFor(remoteHost, node, peer string, cs *tls.Conn
 	return sess.ID
 }
 
-// room reports whether every subscriber's queue takes n entries more, or
-// could never hold them; s.mu is held for reading, s.publishing locked
-func (s *HTTPChainSource) room(n int) bool {
-	for _, q := range s.subscribers {
+// room reports whether every queue takes n entries more, or could never hold
+// them; the source's publishing is locked
+func room(subscribers []*core.Queue[core.LogEntry], n int) bool {
+	for _, q := range subscribers {
 		if free := q.Limit() - q.Len(); free < n && n <= q.Limit() {
 			return false
 		}
@@ -555,24 +570,42 @@ func (s *HTTPChainSource) room(n int) bool {
 	return true
 }
 
-// publish queues entries for all subscribers; s.mu is held for reading. Those
-// with a receipt wait for room, until ctx ends, and are lost past it.
-func (s *HTTPChainSource) publish(ctx context.Context, entries []core.LogEntry, receipt *core.Receipt) {
+// fits reports whether every queue could hold n entries at once
+func fits(subscribers []*core.Queue[core.LogEntry], n int) bool {
+	for _, q := range subscribers {
+		if n > q.Limit() {
+			return false
+		}
+	}
+	return true
+}
+
+// publish queues entries for all subscribers. What finds no room is dropped
+// and counted, or, with a receipt, lost; waits has it wait for room until ctx
+// ends first.
+func (s *HTTPChainSource) publish(ctx context.Context, subscribers []*core.Queue[core.LogEntry], entries []core.LogEntry, receipt *core.Receipt, waits bool) {
 	if len(entries) == 0 {
 		return
 	}
 	s.totalEntries.Add(uint64(len(entries)))
 	s.lastEntryTime.Store(entries[len(entries)-1].Time)
 
-	receipt.Add(len(entries) * len(s.subscribers))
-	for _, q := range s.subscribers {
+	receipt.Add(len(entries) * len(subscribers))
+	for _, q := range subscribers {
+		taken := false
 		switch {
-		case receipt == nil:
-			if !q.Offer(entries...) {
-				s.droppedEntries.Add(uint64(len(entries)))
-			}
-		case receipt.Lost() || !q.Put(ctx.Done(), entries...):
+		case receipt.Lost():
+		case waits:
+			taken = q.Put(ctx.Done(), entries...)
+		default:
+			taken = q.Offer(entries...)
+		}
+		switch {
+		case taken:
+		case receipt != nil:
 			receipt.Settle(len(entries), false)
+		default:
+			s.droppedEntries.Add(uint64(len(entries)))
 		}
 	}
 }

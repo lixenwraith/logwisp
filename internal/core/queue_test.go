@@ -79,8 +79,8 @@ func TestOfferGivesAFullQueuesTakerOneTurn(t *testing.T) {
 	}
 }
 
-// Put waits while the queue is full, and gives up when stop closes; with
-// room it queues though stop is closed already
+// Put waits while the queue is full, and gives up when stop closes, PutBy at
+// its time too; with room either queues though stop is closed already
 func TestPutWaitsForRoomUntilStop(t *testing.T) {
 	q, stop := NewQueue[int](1), make(chan struct{})
 	q.Offer(1)
@@ -102,6 +102,15 @@ func TestPutWaitsForRoomUntilStop(t *testing.T) {
 	q.Take(nil, 0)
 	if !q.Put(stop, 4) {
 		t.Fatal("Put refused a queue with room because stop was closed")
+	}
+	start := time.Now()
+	if q.PutBy(nil, start.Add(30*time.Millisecond), 5) || time.Since(start) < 30*time.Millisecond {
+		t.Fatalf("PutBy into a full queue did not wait for its time: back after %v", time.Since(start))
+	}
+	go func() { put <- q.PutBy(nil, time.Now().Add(time.Minute), 6) }()
+	time.Sleep(10 * time.Millisecond)
+	if got, _ := q.Take(nil, 0); !slices.Equal(got, []int{4}) || !<-put {
+		t.Fatalf("took %v; the waiting PutBy was not queued once there was room", got)
 	}
 }
 

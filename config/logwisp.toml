@@ -201,9 +201,10 @@
 ## over 1 MiB, or one left unterminated for 2 s, is split.
 # raw = false
 # from = "end"                          # end|start: where a newly found file is read from
-## How far each file was delivered, kept in this file: after a stop, a reload or
-## a kill lw goes on from there. from is then for the first start alone. One file
-## a source, in a directory lw may write to.
+## How far each file's lines were delivered, or dropped at a full sink, kept in
+## this file: after a stop, a reload or a kill lw goes on from there. from is
+## then for the first start alone. One file a source, in a directory lw may
+## write to. A sink waits rather than drops only where its on_full says so.
 # position_file = ""                    # Example: "/var/lib/logwisp/app.places"
 
 ## Console source (stdin; one in the whole configuration). lw exits at end of
@@ -277,7 +278,12 @@
 # buffer_size = 1000
 # max_body_bytes = 8388608              # Per-request cap (8 MiB)
 # read_timeout_ms = 30000
-# confirm_timeout_ms = 5000             # A batch is answered once the file and http_chain sinks have it; past this, 503: its sender sends it again
+## confirm answers a batch once the pipeline's file or http_chain sink has it,
+## and 503 when that lost it or took longer than confirm_timeout_ms: its sender
+## then sends it again. Such a pipeline has one sink. Off, a batch is answered
+## once it is queued.
+# confirm = false
+# confirm_timeout_ms = 5000
 # trust_node = true                     # false: label entries by remote address
 # [pipelines.plugin_sources.config.tls]
 # enabled = false
@@ -342,6 +348,7 @@
 # min_disk_free_mb = 100                # the sink's oldest files go, then writing pauses; 0 = no floor
 # retention_hours = 168.0               # the sink's files older than this are deleted; 0 keeps them
 # buffer_size = 1000
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits, each entry in the file before the next
 # flush_interval_ms = 100
 
 ## HTTP sink (server-sent events, a JSON status document and a browser viewer)
@@ -441,7 +448,7 @@
 # port = 9440                           # Required (example)
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
-# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits and reads its files later
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits, and a source that can reads later
 # dial_timeout_ms = 5000
 # write_timeout_ms = 5000
 # backoff_min_ms = 500
@@ -475,7 +482,7 @@
 # ingest_path = "/ingest"               # Starts with "/", clean (one trailing "/" allowed), none of { } % ? #; not "/auth"
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
-# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits and reads its files later
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits, and a source that can reads later
 # max_batch_count = 100
 # max_batch_bytes = 1048576
 # flush_interval_ms = 1000

@@ -107,21 +107,36 @@ func TestABatchThePipelineCannotTakeIsRefusedWhole(t *testing.T) {
 	}
 }
 
-// Where a sink of the pipeline can say what became of its entries, a batch gets
-// its 204 once they are all delivered. One of them lost, or none yet when
+// A batch gets its 204 once the pipeline's queue has it, whatever its sinks can
+// say. With confirm, once they have all of it: one entry lost, or none yet when
 // confirm_timeout_ms is over, it gets 503, and what is left of it is delivered
-// no more: the sink that sent it sends it again. One larger than the queue goes
-// through as that empties.
+// no more, as its sender sends it again. One larger than the queue goes through
+// as that empties, and holds up no batch behind it.
 func TestABatchIsAcknowledgedOnceItsEntriesAre(t *testing.T) {
 	manager := session.NewManager(time.Hour)
 	t.Cleanup(manager.Stop)
-	created, err := NewHTTPChainSourcePlugin("in", map[string]any{"host": "127.0.0.1", "port": int64(1), "buffer_size": int64(4), "confirm_timeout_ms": int64(300)},
-		log.NewLogger(), session.NewProxy(manager, "in"))
-	if err != nil {
-		t.Fatal(err)
+	source := func(options map[string]any) *HTTPChainSource {
+		options["host"], options["port"], options["buffer_size"] = "127.0.0.1", int64(1), int64(4)
+		created, err := NewHTTPChainSourcePlugin("in", options, log.NewLogger(), session.NewProxy(manager, "in"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		created.(*HTTPChainSource).Ask()
+		return created.(*HTTPChainSource)
 	}
-	src := created.(*HTTPChainSource)
-	src.Ask()
+	request := func(n int) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(strings.Repeat(`{"msg":"m"}`+"\n", n)))
+		req.Header.Set(chain.HeaderProtocol, strconv.Itoa(chain.ProtocolVersion))
+		return req
+	}
+	plain := source(map[string]any{})
+	queued, rec := plain.Subscribe(), httptest.NewRecorder()
+	plain.handleIngest(rec, request(3))
+	if got, _ := queued.Take(nil, 0); rec.Code != http.StatusNoContent || len(got) != 3 || got[0].Receipt != nil {
+		t.Fatalf("without confirm: %d, %d entries queued that nobody settled", rec.Code, len(got))
+	}
+
+	src := source(map[string]any{"confirm": true, "confirm_timeout_ms": int64(300)})
 	queues := []*core.Queue[core.LogEntry]{src.Subscribe(), src.Subscribe()}
 	// post sends n entries and settles each queue's as they come: as lost from the
 	// one lose on, and not at all from the one leave on
@@ -152,10 +167,8 @@ func TestABatchIsAcknowledgedOnceItsEntriesAre(t *testing.T) {
 				}
 			})
 		}
-		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(strings.Repeat(`{"msg":"m"}`+"\n", n)))
-		req.Header.Set(chain.HeaderProtocol, strconv.Itoa(chain.ProtocolVersion))
 		rec := httptest.NewRecorder()
-		src.handleIngest(rec, req)
+		src.handleIngest(rec, request(n))
 		close(answered)
 		wg.Wait()
 		return rec.Code, left
@@ -171,11 +184,29 @@ func TestABatchIsAcknowledgedOnceItsEntriesAre(t *testing.T) {
 		t.Fatalf("one lost: %d", code)
 	}
 	code, left := post(3, all, 3)
-	if code != http.StatusServiceUnavailable || len(left) != 2 || !left[0].Urgent || !left[0].Lost() {
-		t.Fatalf("one of each queue not settled in time: %d, %d left, a peer waits %v, given up %v", code, len(left), left[0].Urgent, left[0].Lost())
+	if code != http.StatusServiceUnavailable || len(left) != 2 || !left[0].Urgent() || !left[0].Lost() {
+		t.Fatalf("one of each queue not settled in time: %d, %d left, a peer waits %v, given up %v", code, len(left), left[0].Urgent(), left[0].Lost())
 	}
-	if n := src.rejectedRequests.Load(); n != 2 {
-		t.Fatalf("%d batches counted as refused, want 2", n)
+	// Nobody takes: the large batch waits for room, and the next is refused meanwhile
+	large := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		src.handleIngest(rec, request(2*core.BatchEntries))
+		large <- rec.Code
+	}()
+	for deadline := time.Now().Add(5 * time.Second); queues[0].Len() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	rec = httptest.NewRecorder()
+	src.handleIngest(rec, request(1))
+	if rec.Code != http.StatusServiceUnavailable || len(large) != 0 {
+		t.Fatalf("a batch behind a large one that waits: %d, the large one answered first: %v", rec.Code, len(large) != 0)
+	}
+	if code := <-large; code != http.StatusServiceUnavailable {
+		t.Fatalf("a large batch nobody takes: %d", code)
+	}
+	if n := src.rejectedRequests.Load(); n != 4 {
+		t.Fatalf("%d batches counted as refused, want 4", n)
 	}
 }
 

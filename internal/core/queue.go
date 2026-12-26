@@ -3,6 +3,7 @@ package core
 import (
 	"runtime"
 	"sync"
+	"time"
 )
 
 // BatchEntries is the most entries a source publishes, and the pipeline takes
@@ -53,6 +54,16 @@ func (q *Queue[T]) Offer(items ...T) bool {
 // Put is Offer that waits while the queue is full, until stop closes: room
 // comes first, so a closed stop loses nothing a queue with room would take
 func (q *Queue[T]) Put(stop <-chan struct{}, items ...T) bool {
+	return q.put(stop, time.Time{}, items)
+}
+
+// PutBy is Put that waits no later than by
+func (q *Queue[T]) PutBy(stop <-chan struct{}, by time.Time, items ...T) bool {
+	return q.put(stop, by, items)
+}
+
+func (q *Queue[T]) put(stop <-chan struct{}, by time.Time, items []T) bool {
+	var late <-chan time.Time // made at the first wait: a put finds room as a rule
 	q.mu.Lock()
 	for !q.add(items) {
 		if q.closed {
@@ -62,13 +73,21 @@ func (q *Queue[T]) Put(stop <-chan struct{}, items ...T) bool {
 		}
 		q.waiting++
 		q.mu.Unlock()
+		if late == nil && !by.IsZero() {
+			timer := time.NewTimer(time.Until(by))
+			defer timer.Stop()
+			late = timer.C
+		}
+		given := false
 		select {
 		case <-q.room:
-			q.mu.Lock()
-			q.waiting--
+			given = true
 		case <-stop:
-			q.mu.Lock()
-			q.waiting--
+		case <-late:
+		}
+		q.mu.Lock()
+		q.waiting--
+		if !given {
 			q.mu.Unlock()
 			return false
 		}

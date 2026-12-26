@@ -49,6 +49,8 @@ type FileSink struct {
 	writerConfig *log.Config
 	logger       *log.Logger // application logger
 	batch        []byte      // the payloads of one record, reused
+	waits        bool        // on_full = "wait": every entry is in the file before the next
+	refused      time.Time   // when the disk last refused a write; the loop's
 
 	// Runtime
 	done      chan struct{}
@@ -110,6 +112,7 @@ func NewFileSinkPlugin(
 		input:        core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		writer:       log.NewLogger(),
 		writerConfig: writerConfig,
+		waits:        opts.OnFull == "wait",
 		done:         make(chan struct{}),
 		exited:       make(chan struct{}),
 		logger:       logger,
@@ -136,10 +139,14 @@ func NewFileSinkPlugin(
 }
 
 func (fs *FileSink) Capabilities() []core.Capability {
-	return []core.Capability{
+	caps := []core.Capability{
 		core.CapSessionAware, // Single output session
 		core.CapConfirm,      // an entry is delivered once the file has it
 	}
+	if fs.waits {
+		caps = append(caps, core.CapBackpressure)
+	}
+	return caps
 }
 
 func (fs *FileSink) Input() *core.Queue[core.TransportEvent] {
@@ -248,20 +255,25 @@ func (fs *FileSink) GetStats() sink.SinkStats {
 	}
 }
 
-// write writes the events in their order: those whose source asks after them
-// are in the file before it goes on, the others are the writer's to write. False
-// once Stop ends the tries of a write that fails: what is left is then lost.
+// write writes the events in their order: those whose source asks after them,
+// or all where the sink waits, are in the file before it goes on, the others
+// are the writer's to write. False once Stop ends the tries of a write that
+// fails: what is left is then lost.
 func (fs *FileSink) write(events []core.TransportEvent) bool {
 	for len(events) > 0 {
-		asked, n := events[0].Entry.Receipt != nil, 1
-		for n < len(events) && (events[n].Entry.Receipt != nil) == asked {
+		held, n := fs.holds(events[0]), 1
+		for n < len(events) && fs.holds(events[n]) == held {
 			n++
 		}
-		if !asked {
+		if !held {
 			fs.hand(events[:n])
 		} else if left := fs.deliver(events[:n]); len(left) > 0 {
+			left = append(left, events[n:]...)
 			core.Settle(left, false)
-			core.Settle(events[n:], false)
+			fs.logger.Warn("msg", "File sink stopped while its disk refused the entries held",
+				"component", "file_sink",
+				"instance_id", fs.id,
+				"entries", len(left))
 			return false
 		}
 		events = events[n:]
@@ -269,10 +281,15 @@ func (fs *FileSink) write(events []core.TransportEvent) bool {
 	return true
 }
 
+// holds reports whether the event is written before the sink goes on
+func (fs *FileSink) holds(event core.TransportEvent) bool {
+	return fs.waits || event.Entry.Receipt != nil
+}
+
 // deliver writes the events, a batch at a time, and settles each batch once the
 // file has it. A batch the disk refuses is tried again until it takes it, but
-// for its entries whose peer waits: that one is told, and sends them again. It
-// returns the events left when Stop ended the tries.
+// for its entries whose peer waits: that one is told, and sends them again,
+// as it is while a refusal is fresh. It returns the events left at Stop.
 func (fs *FileSink) deliver(events []core.TransportEvent) []core.TransportEvent {
 	if cap(fs.batch) > 4*confirmBytes {
 		fs.batch = nil // a long entry's is not held
@@ -289,18 +306,23 @@ func (fs *FileSink) deliver(events []core.TransportEvent) []core.TransportEvent 
 			fs.batch = append(fs.batch, events[n].Payload...)
 			n++
 		}
-		err := fs.writer.WriteLines(fs.batch)
-		if err == nil {
-			fs.totalProcessed.Add(uint64(n))
-			fs.lastProcessed.Store(time.Now())
-			core.Settle(events[:n], true)
-			events = events[n:]
-			continue
+		// A disk that refused is looked at again each retryInterval, not each batch
+		fresh := time.Since(fs.refused) < retryInterval
+		if !fresh {
+			err := fs.writer.WriteLines(fs.batch)
+			if err == nil {
+				fs.totalProcessed.Add(uint64(n))
+				fs.lastProcessed.Store(time.Now())
+				core.Settle(events[:n], true)
+				events = events[n:]
+				continue
+			}
+			fs.refused = time.Now()
+			fs.diagnose(err.Error())
 		}
-		fs.diagnose(err.Error())
 		held := events[:0]
 		for _, event := range events[:n] {
-			if r := event.Entry.Receipt; r.Urgent {
+			if r := event.Entry.Receipt; r.Urgent() {
 				r.Settle(1, false)
 			} else {
 				held = append(held, event)

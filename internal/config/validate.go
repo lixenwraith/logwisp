@@ -128,6 +128,10 @@ func validatePipelines(pipelines []PipelineConfig, writers map[string]string) er
 						at(path+".config.position_file", fmt.Errorf("%s writes this file already; give this source another", first))
 					}
 					writers[key] = cmp.Or(writers[key], path)
+				case *HTTPChainSourceOptions:
+					if o.Confirm && len(p.PluginSinks) > 1 {
+						at(path+".config.confirm", errors.New("a source that confirms needs a pipeline of one sink: a batch one of several lost is sent again to them all; forward from a second pipeline, whose file source follows what this one wrote"))
+					}
 				}
 			}
 		}

@@ -106,7 +106,9 @@ func TestAnEntryIsDeliveredOnceTheFileHasIt(t *testing.T) {
 			data, _ := os.ReadFile(filepath.Join(dir, "out.log"))
 			answers <- answer{name, delivered, bytes.Contains(data, []byte(name+"\n"))}
 		})
-		r.Urgent = urgent
+		if urgent {
+			r.Until = time.Now().Add(time.Minute)
+		}
 		fs.Input().Put(nil, core.TransportEvent{Payload: []byte(name + "\n"), Entry: core.LogEntry{Receipt: r}})
 	}
 	want := func(name string, delivered bool) {
@@ -154,6 +156,38 @@ func TestAnEntryIsDeliveredOnceTheFileHasIt(t *testing.T) {
 	data, _ := os.ReadFile(filepath.Join(dir, "out.log"))
 	if text := strings.Replace(string(data), "peer1\n", "", 1); text != "unasked\na\nb\nc\n" {
 		t.Fatalf("the file holds %q", data)
+	}
+}
+
+// A sink that waits has each entry in the file before the next, asked after or
+// not: one the disk refuses is held, not handed to the writer to drop, and
+// written once there is room
+func TestASinkThatWaitsHoldsWhatTheDiskRefuses(t *testing.T) {
+	dir := t.TempDir()
+	fs := newSink(t, dir, map[string]any{"on_full": "wait", "min_disk_free_mb": int64(1) << 40})
+	if !slices.Contains(fs.Capabilities(), core.CapBackpressure) {
+		t.Fatal("a sink that waits does not have the pipeline wait")
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		fs.Input().Put(nil, core.TransportEvent{Payload: []byte(name + "\n")})
+	}
+	if err := fs.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Stop()
+	time.Sleep(2 * retryInterval)
+	if data, _ := os.ReadFile(filepath.Join(dir, "out.log")); len(data) > 0 || fs.writer.Dropped() != 0 {
+		t.Fatalf("a disk without room: the file holds %q, %d records dropped", data, fs.writer.Dropped())
+	}
+	if err := fs.writer.ApplyConfigString("min_disk_free_kb=0"); err != nil {
+		t.Fatal(err)
+	}
+	var data []byte
+	for deadline := time.Now().Add(5 * time.Second); string(data) != "a\nb\nc\n" && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		data, _ = os.ReadFile(filepath.Join(dir, "out.log"))
+	}
+	if string(data) != "a\nb\nc\n" {
+		t.Fatalf("once there is room the file holds %q", data)
 	}
 }
 
