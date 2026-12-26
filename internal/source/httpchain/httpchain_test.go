@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -103,6 +104,78 @@ func TestABatchThePipelineCannotTakeIsRefusedWhole(t *testing.T) {
 	entries.Take(nil, 1)
 	if code := post(2); code != http.StatusNoContent || entries.Len() != 4 || src.droppedEntries.Load() != 0 {
 		t.Fatalf("once there is room: %d, %d queued, %d dropped", code, entries.Len(), src.droppedEntries.Load())
+	}
+}
+
+// Where a sink of the pipeline can say what became of its entries, a batch gets
+// its 204 once they are all delivered. One of them lost, or none yet when
+// confirm_timeout_ms is over, it gets 503, and what is left of it is delivered
+// no more: the sink that sent it sends it again. One larger than the queue goes
+// through as that empties.
+func TestABatchIsAcknowledgedOnceItsEntriesAre(t *testing.T) {
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	created, err := NewHTTPChainSourcePlugin("in", map[string]any{"host": "127.0.0.1", "port": int64(1), "buffer_size": int64(4), "confirm_timeout_ms": int64(300)},
+		log.NewLogger(), session.NewProxy(manager, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := created.(*HTTPChainSource)
+	src.Ask()
+	queues := []*core.Queue[core.LogEntry]{src.Subscribe(), src.Subscribe()}
+	// post sends n entries and settles each queue's as they come: as lost from the
+	// one lose on, and not at all from the one leave on
+	post := func(n, lose, leave int) (code int, left []*core.Receipt) {
+		t.Helper()
+		answered := make(chan struct{})
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for _, q := range queues {
+			wg.Go(func() {
+				var entries []core.LogEntry
+				for got := 0; got < n; {
+					select {
+					case <-q.Ready():
+					case <-answered:
+						return
+					}
+					entries, _ = q.Take(entries[:0], 0)
+					for _, e := range entries {
+						if got++; got < leave {
+							e.Receipt.Settle(1, got < lose)
+							continue
+						}
+						mu.Lock()
+						left = append(left, e.Receipt)
+						mu.Unlock()
+					}
+				}
+			})
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(strings.Repeat(`{"msg":"m"}`+"\n", n)))
+		req.Header.Set(chain.HeaderProtocol, strconv.Itoa(chain.ProtocolVersion))
+		rec := httptest.NewRecorder()
+		src.handleIngest(rec, req)
+		close(answered)
+		wg.Wait()
+		return rec.Code, left
+	}
+	const all = 1 << 20
+	if code, _ := post(3, all, all); code != http.StatusNoContent {
+		t.Fatalf("all delivered: %d", code)
+	}
+	if code, _ := post(3*core.BatchEntries, all, all); code != http.StatusNoContent {
+		t.Fatalf("a batch larger than the queue: %d", code)
+	}
+	if code, _ := post(3, 3, all); code != http.StatusServiceUnavailable {
+		t.Fatalf("one lost: %d", code)
+	}
+	code, left := post(3, all, 3)
+	if code != http.StatusServiceUnavailable || len(left) != 2 || !left[0].Urgent || !left[0].Lost() {
+		t.Fatalf("one of each queue not settled in time: %d, %d left, a peer waits %v, given up %v", code, len(left), left[0].Urgent, left[0].Lost())
+	}
+	if n := src.rejectedRequests.Load(); n != 2 {
+		t.Fatalf("%d batches counted as refused, want 2", n)
 	}
 }
 

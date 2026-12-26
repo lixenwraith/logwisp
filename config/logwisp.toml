@@ -273,6 +273,7 @@
 # buffer_size = 1000
 # max_body_bytes = 8388608              # Per-request cap (8 MiB)
 # read_timeout_ms = 30000
+# confirm_timeout_ms = 5000             # A batch is answered once the file and http_chain sinks have it; past this, 503: its sender sends it again
 # trust_node = true                     # false: label entries by remote address
 # [pipelines.plugin_sources.config.tls]
 # enabled = false
