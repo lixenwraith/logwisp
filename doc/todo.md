@@ -152,20 +152,23 @@ from a ports tree (`make stage check-plist` in a `cp -RL` copy of
 - Priority: P3
 - Status: open to contribution
 - Affected files: `internal/source/file/file_watcher.go`,
+  `internal/source/file/place.go`,
   `internal/authz/scram.go`, `cmd/lw/auth.go`, `cmd/lw/main.go`,
   `internal/config/file.go`, `internal/tlsx/tlsx.go`, the tests that call
   `syscall.Mkfifo`, `Kill`, `Dup` or `GetsockoptInt`,
   `.github/workflows/test.yml`
 
-`GOOS=windows go build ./cmd/lw` stops at four Unix-only calls: `inodeOf`'s
-`syscall.Stat_t`, `readDescriptor`'s `fcntl` for `/dev/fd/N` passwords, `lw
+`GOOS=windows go build ./cmd/lw` stops at Unix-only calls: `inodeOf`'s and
+`linked`'s `syscall.Stat_t`, the `position_file`'s `Flock` and `O_NOFOLLOW`,
+`readDescriptor`'s `fcntl` for `/dev/fd/N` passwords, `lw
 auth` keeping a file's owner, and `SIGUSR1`. With those behind `unix` build
 constraints it builds. The mode checks read POSIX bits Windows does not keep,
 so as written they would refuse every log and credentials directory there.
 Closes with lw building and its Go tests passing on `windows-latest` in the
-Test workflow: those four calls and the mode checks skipped on Windows, a
-reload by the file watch alone, `/dev/fd` passwords refused there, and the
-FIFO and signal tests behind `unix`. A Windows service, installer and package
+Test workflow: those calls and the mode checks skipped on Windows, a
+reload by the file watch alone, `/dev/fd` passwords and a `position_file`, which
+knows files by their inodes, refused there, and the FIFO and signal tests behind
+`unix`. A Windows service, installer and package
 stay out of it.
 
 ## Configuration
@@ -209,6 +212,22 @@ lixenwraith/config holds it to, but a plugin's `config` table passes through
 and the composer's JSON: `max_size_mb = "5"` loads there and is refused as
 `interval_ms = "1000"`. Closes with a file's plugin options taking their TOML
 type alone, specs and JSON converting as now; the choice is whether to.
+
+## Chaining
+
+### Acknowledge entries on `tcp_chain`
+
+- Priority: P2
+- Status: to review
+- Affected files: `internal/chain/proto.go`,
+  `internal/sink/tcpchain/tcpchain.go`, `internal/source/tcpchain/tcpchain.go`
+
+The protocol has no answer, so what is in flight when a link breaks is lost, and
+a `file` source's place moves once the sink's queue has an entry. An optional
+field in the `Hello`, answered by the source, would have it write back how many
+lines its pipeline's sinks have, and the sink keep those not yet counted, to send
+them first on the next link. Closes with both plugins on `core.Receipt` as the
+`http_chain` ones are, and `test/delivery-test.sh` run over both transports.
 
 ## Performance
 

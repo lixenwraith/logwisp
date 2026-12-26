@@ -178,7 +178,7 @@ func TestCheckBuildsWithoutStarting(t *testing.T) {
 	path, out := filepath.Join(dir, "empty.toml"), filepath.Join(dir, "out")
 	testutil.WriteFile(t, path, "")
 	if code := checkConfig(loadTestConfig(t, path, "--source", "null", "--sink", "http:host=127.0.0.1,port=15862",
-		"--sink", "file:name=check,directory="+out)); code != 0 {
+		"--sink", "file:name=check,directory="+out), false); code != 0 {
 		t.Fatalf("valid configuration: exit %d", code)
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:15862")
@@ -189,9 +189,47 @@ func TestCheckBuildsWithoutStarting(t *testing.T) {
 	if _, err := os.Stat(out); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("check created the file sink's directory: %v", err)
 	}
-	missing := filepath.Join(dir, "missing")
-	if code := checkConfig(loadTestConfig(t, path, "--source", "null", "--sink",
-		"http:port=15862,tls.enabled=true,tls.cert_file="+missing+",tls.key_file="+missing)); code != 1 {
-		t.Fatalf("listener TLS without its certificate file: exit %d, want 1", code)
+}
+
+// lw --check names every file missing by its key, apart from what is wrong, and
+// builds the rest: with --allow-missing it passes without them, and fails all the
+// same for an option that is wrong
+func TestCheckTellsMissingFilesFromWhatIsWrong(t *testing.T) {
+	testLogger(t)
+	dir := t.TempDir()
+	path, cert, key := filepath.Join(dir, "empty.toml"), filepath.Join(dir, "no.crt"), filepath.Join(dir, "no.key")
+	testutil.WriteFile(t, path, "")
+	in := "http_chain:port=15862,tls.enabled=true,tls.cert_file=" + cert + ",tls.key_file=" + key
+	out := "tcp_chain:host=h,port=1,tls.enabled=true,tls.ca_file=" + cert
+	check := func(allow bool, args ...string) (int, string) {
+		t.Helper()
+		said, stderr := filepath.Join(t.TempDir(), "stderr"), os.Stderr
+		f, err := os.Create(said)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stderr = f
+		defer func() { os.Stderr = stderr }()
+		code := checkConfig(loadTestConfig(t, path, args...), allow)
+		f.Close()
+		data, _ := os.ReadFile(said)
+		return code, string(data)
+	}
+	want := "file missing: pipelines[0].plugin_sources[http_chain].config.tls.cert_file: " + cert + "\n" +
+		"file missing: pipelines[0].plugin_sources[http_chain].config.tls.key_file: " + key + "\n" +
+		"file missing: pipelines[0].plugin_sinks[tcp_chain].config.tls.ca_file: " + cert + "\n"
+	args := []string{"--source", in, "--sink", out, "--sink", "null"}
+	if code, said := check(false, args...); code != 1 || said != want+"configuration ok: 1 pipeline(s), but for 3 file(s) missing (--allow-missing passes them)\n" {
+		t.Errorf("exit %d, said %s", code, said)
+	}
+	if code, said := check(true, args...); code != 0 || said != want {
+		t.Errorf("allowed: exit %d, said %s", code, said)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "out.log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args[len(args)-1] = "file:name=out,directory=" + dir
+	if code, said := check(true, args...); code != 1 || !strings.Contains(said, want) || !strings.Contains(said, "configuration invalid: ") {
+		t.Errorf("allowed, with a sink that cannot be built: exit %d, said %s", code, said)
 	}
 }

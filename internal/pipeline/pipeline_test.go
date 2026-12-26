@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lixenwraith/logwisp/internal/config"
@@ -530,7 +532,7 @@ func TestDispatchCountsEachSinksDrops(t *testing.T) {
 func TestReleasedDispatchStillFillsASinkWithRoom(t *testing.T) {
 	const n = 1000
 	room, full := &slowSink{in: queue(n)}, &slowSink{in: queue(0)}
-	p := &Pipeline{halt: make(chan struct{}), outlets: []*outlet{{sink: room, backpressure: true}, {sink: full, backpressure: true}}}
+	p := &Pipeline{halt: make(chan struct{}), outlets: []*outlet{{sink: room, backpressure: true}, {sink: full, backpressure: true, logger: log.NewLogger()}}}
 	close(p.halt)
 	for range n {
 		p.dispatch([]core.TransportEvent{{}})
@@ -538,6 +540,156 @@ func TestReleasedDispatchStillFillsASinkWithRoom(t *testing.T) {
 	if room.in.Len() != n || p.outlets[0].dropped.Load() != 0 || p.outlets[1].dropped.Load() != n {
 		t.Fatalf("a sink with room took %d of %d, dropped %d; a full one dropped %d",
 			room.in.Len(), n, p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load())
+	}
+}
+
+// What becomes of an entry whose source asks is told for every sink: left out by
+// a filter it is done with, a sink that can say settles it, another has it at
+// the hand-over. A full sink of either kind is waited for, none is dropped, and
+// what a stop cuts off is lost.
+func TestASourceIsToldWhatBecameOfItsEntries(t *testing.T) {
+	says, plain := &slowSink{in: queue(1)}, &fullSink{in: queue(2)}
+	cfg := &config.FlowConfig{Filters: []config.FilterConfig{{Type: "exclude", Patterns: []string{"^noise$"}}}}
+	f, err := flow.NewFlow(cfg, log.NewLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Pipeline{Config: &config.PipelineConfig{}, halt: make(chan struct{}),
+		outlets: []*outlet{{sink: says, confirms: true}, {sink: plain}}}
+	p.flow.Store(f)
+	q := core.NewQueue[core.LogEntry](10)
+	answers := make(chan string, 10)
+	publish := func(messages ...string) {
+		for _, m := range messages {
+			q.Put(nil, core.LogEntry{Message: m, Receipt: core.NewReceipt(new(core.Run), 1, func(delivered bool) {
+				answers <- fmt.Sprint(m, " ", delivered)
+			})})
+		}
+	}
+	publish("noise", "a", "b", "c", "d")
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		p.process("src", q)
+	}()
+	want := func(answer string) {
+		t.Helper()
+		select {
+		case got := <-answers:
+			if got != answer {
+				t.Fatalf("answered %q, want %q", got, answer)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no answer, want %q", answer)
+		}
+	}
+	want("noise true")
+	var got []core.TransportEvent
+	for deadline := time.Now().Add(5 * time.Second); len(got) < 4 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		got, _ = says.in.Take(got, 0)
+	}
+	if len(got) != 4 || len(answers) != 0 {
+		t.Fatalf("the sink that can say has %d entries, and %d answers came before it settled any", len(got), len(answers))
+	}
+	core.Settle(got[:1], true)
+	want("a true")
+	core.Settle(got[1:2], false)
+	want("b false")
+	core.Settle(got[2:], true)
+	want("c true")
+	want("d true")
+	// Both sinks full: what comes next waits, and is lost once the stop ends that
+	says.in.Put(nil, core.TransportEvent{})
+	publish("cut")
+	time.Sleep(20 * time.Millisecond)
+	if len(answers) != 0 {
+		t.Fatalf("answered %q at a full sink", <-answers)
+	}
+	close(p.halt)
+	q.Close()
+	<-ended
+	want("cut false")
+	if a, b := p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load(); a+b != 0 {
+		t.Fatalf("%d and %d entries counted as dropped", a, b)
+	}
+}
+
+type writer func(p []byte)
+
+func (w writer) Write(p []byte) (int, error) {
+	w(p)
+	return len(p), nil
+}
+
+// A sink's drops at its full queue are in lw's log, a line a minute at most with
+// how many since the last: a burst's in one, and at the stop what is left
+func TestDropsAreLoggedOnceAMinuteWithTheirCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lines := make(chan string, 10)
+		logger := log.NewLogger()
+		logger.SetConsoleWriter(writer(func(p []byte) { lines <- string(p) }))
+		if err := logger.ApplyConfigString("format=txt"); err != nil || logger.Start() != nil {
+			t.Fatal(err)
+		}
+		defer logger.Shutdown()
+		o := &outlet{id: "fwd", logger: logger}
+		var told []string
+		logged := func() []string {
+			logger.Flush(time.Second)
+			for len(lines) > 0 {
+				_, count, _ := strings.Cut(<-lines, "sink fwd dropped ")
+				told = append(told, strings.Join(strings.Fields(count)[:3], " "))
+			}
+			return told
+		}
+		for range 3 {
+			o.drop(100)
+		}
+		time.Sleep(2 * time.Second)
+		for range 50 {
+			o.drop(1)
+			time.Sleep(time.Second)
+		}
+		if got := logged(); !slices.Equal(got, []string{"300 dropped_in_all 300"}) {
+			t.Fatalf("logged %q within the first minute", got)
+		}
+		time.Sleep(time.Minute)
+		o.drop(7)
+		o.tell()
+		o.tell()
+		if got := logged(); !slices.Equal(got, []string{"300 dropped_in_all 300", "50 dropped_in_all 350", "7 dropped_in_all 357"}) {
+			t.Fatalf("logged %q in all", got)
+		}
+	})
+}
+
+// A pipeline that writes its chain peers' entries raw for want of a format is
+// warned about, as their nodes are lost, one that asks for raw is not
+func TestRawOnPurposeIsNotWarnedAbout(t *testing.T) {
+	for _, c := range []struct {
+		flow  *config.FlowConfig
+		sink  string
+		warns bool
+	}{
+		{nil, "file", true},
+		{&config.FlowConfig{Format: &config.FormatConfig{}}, "file", true},
+		{&config.FlowConfig{Format: &config.FormatConfig{Type: "raw"}}, "file", false},
+		{&config.FlowConfig{Format: &config.FormatConfig{Type: "txt"}}, "file", false},
+		{nil, "tcp_chain", false},
+	} {
+		var out bytes.Buffer
+		logger := log.NewLogger()
+		logger.SetConsoleWriter(&out)
+		if err := logger.ApplyConfigString("format=txt"); err != nil || logger.Start() != nil {
+			t.Fatal(err)
+		}
+		p := &Pipeline{logger: logger, Config: &config.PipelineConfig{Flow: c.flow,
+			PluginSources: []config.PluginSourceConfig{{ID: "in", Type: "http_chain"}}, PluginSinks: []config.PluginSinkConfig{{ID: "out", Type: c.sink}}}}
+		p.warnUnlabelled()
+		logger.Shutdown()
+		if warned := strings.Contains(out.String(), "without the node"); warned != c.warns {
+			t.Errorf("flow %+v to a %s sink: warned %v, want %v", c.flow, c.sink, warned, c.warns)
+		}
 	}
 }
 

@@ -156,8 +156,11 @@ func bootstrapService(ctx context.Context, cfg *config.Config, tap *core.Tap) (*
 
 // checkConfig builds every pipeline and plugin as a start would, so TLS files,
 // credentials and options are loaded and their warnings print, then exits
-// before anything binds or reads: plugins start goroutines only in Start.
-func checkConfig(cfg *config.Config) int {
+// before anything binds or reads: plugins start goroutines only in Start. The
+// files missing are told apart from what is wrong, every one, and fail the check
+// unless allowed; of the plugins they are missing for the options alone are
+// checked, as the load did.
+func checkConfig(cfg *config.Config, allowMissing bool) int {
 	if _, err := logConfig(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "configuration invalid: logging: %v\n", err)
 		return 1
@@ -166,12 +169,51 @@ func checkConfig(cfg *config.Config) int {
 	if err := initializeLogger(cfg); err == nil && logger.Start() == nil {
 		defer shutdownLogger()
 	}
+	missing := setAsideMissing(cfg)
+	for _, file := range missing {
+		fmt.Fprintf(os.Stderr, "file missing: %s\n", file)
+	}
 	if _, err := service.NewService(context.Background(), cfg, logger); err != nil {
 		fmt.Fprintf(os.Stderr, "configuration invalid: %v\n", err)
 		return 1
 	}
-	fmt.Printf("configuration ok: %d pipeline(s)\n", len(cfg.Pipelines))
+	ok := fmt.Sprintf("configuration ok: %d pipeline(s)", len(cfg.Pipelines))
+	switch n := len(missing); {
+	case n == 0:
+	case !allowMissing:
+		fmt.Fprintf(os.Stderr, "%s, but for %d file(s) missing (--allow-missing passes them)\n", ok, n)
+		return 1
+	default:
+		ok += fmt.Sprintf(", %d file(s) missing", n)
+	}
+	fmt.Println(ok)
 	return 0
+}
+
+// setAsideMissing puts the null plugin in the place of each source and sink that
+// a file is missing for, so that the others are built, and names the files
+func setAsideMissing(cfg *config.Config) (files []string) {
+	lacks := func(path, role, id, typ string, options map[string]any) bool {
+		missing := config.Missing(role, typ, options)
+		for _, file := range missing {
+			files = append(files, fmt.Sprintf("%s.plugin_%ss[%s].config.%s", path, role, id, file))
+		}
+		return len(missing) > 0
+	}
+	for i := range cfg.Pipelines {
+		p, path := &cfg.Pipelines[i], fmt.Sprintf("pipelines[%d]", i)
+		for k, s := range p.PluginSources {
+			if lacks(path, "source", s.ID, s.Type, s.Config) {
+				p.PluginSources[k] = config.PluginSourceConfig{ID: s.ID, Type: "null"}
+			}
+		}
+		for k, s := range p.PluginSinks {
+			if lacks(path, "sink", s.ID, s.Type, s.Config) {
+				p.PluginSinks[k] = config.PluginSinkConfig{ID: s.ID, Type: "null"}
+			}
+		}
+	}
+	return files
 }
 
 // dumpConfig prints the effective configuration, flags and environment

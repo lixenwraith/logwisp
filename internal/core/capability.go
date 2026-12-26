@@ -15,4 +15,5 @@ const (
 
 	// Flow capabilities
 	CapBackpressure Capability = "backpressure" // a full input stalls the pipeline instead of dropping
+	CapConfirm      Capability = "confirm"      // settles its events' receipts once they are written or delivered
 )

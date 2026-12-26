@@ -56,7 +56,7 @@ func TestCommandLineGrammar(t *testing.T) {
 	}
 	for _, argv := range [][]string{{"-c"}, {"--config"}, {"--config="}, {"-c="}, {"-c", "--quiet"},
 		{"-v"}, {"-qt"}, {"-u", "x"}, {"-config", "x"}, {"--logging.level"}, {"--logging.file.retention_hours", "-1"},
-		{"--check=false"}, {"--version=true"}, {"--tui=x"}, {"-T", "x"}, {"--source"}, {"--sink=", "x"}, {"-p"}, {"--filter", "--sink", "x"}} {
+		{"--check=false"}, {"--allow-missing"}, {"--version=true"}, {"--tui=x"}, {"-T", "x"}, {"--source"}, {"--sink=", "x"}, {"-p"}, {"--filter", "--sink", "x"}} {
 		if _, err := parseCommandLine(argv); err == nil {
 			t.Errorf("%q accepted", argv)
 		}
@@ -312,7 +312,7 @@ func TestAFileSizeWithoutLimitNeedsNoTotal(t *testing.T) {
 	for _, pair := range [][2]string{{"0", "0"}, {"100", "0"}, {"100", "100"}} {
 		cfg := loadTestConfig(t, empty, sizes(pair[0], pair[1])...)
 		cfg.Quiet = false
-		if code := checkConfig(cfg); code != 0 {
+		if code := checkConfig(cfg, false); code != 0 {
 			t.Errorf("size %s, total %s: check exits %d", pair[0], pair[1], code)
 		}
 	}
@@ -485,7 +485,7 @@ func TestEveryPresetBuilds(t *testing.T) {
 			t.Errorf("preset %s has no sample here", p.Name)
 			continue
 		}
-		if code := checkConfig(loadTestConfig(t, empty, "--preset", sample)); code != 0 {
+		if code := checkConfig(loadTestConfig(t, empty, "--preset", sample), false); code != 0 {
 			t.Errorf("%s: lw --check exit %d", sample, code)
 		}
 	}

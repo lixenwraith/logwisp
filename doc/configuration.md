@@ -55,8 +55,8 @@ Top-level keys, each as type and default:
   empty or unset, `TERM` not `dumb`), `"always"` or `"never"`; see the
   [console sink](sinks.md#console).
 
-`--version`, `--check`, `--dump`, `--schema` and `--tui` are switches, not
-settings: a file key or `LOGWISP_` variable of their name (`check`,
+`--version`, `--check`, `--allow-missing`, `--dump`, `--schema` and `--tui` are
+switches, not settings: a file key or `LOGWISP_` variable of their name (`check`,
 `LOGWISP_CHECK`) is refused as unknown.
 
 ## Application Logging
@@ -231,7 +231,8 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
   `format`, `sanitization`).
 - Pipelines: at least one; names set and unique; a source and a sink each;
   ids unique among a pipeline's sources and among its sinks; one `console`
-  source in the whole configuration.
+  source in the whole configuration; no two writers of one file, be they `file`
+  sinks, lw's own log or `file` sources with one `position_file`.
 - Plugin options are decoded in full: unknown keys at any depth, kinds,
   required keys, enums, ranges, paths, and the `tls`, `auth` and `acl` rules
   of the plugin's side; a `tls` table's rules only when it is `enabled`, and
@@ -255,7 +256,8 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
   since a misspelled table path would drop the whole table it heads.
 - Files a plugin names (certificates, keys, CA files, credentials, password
   files) are read when it is built: at start, at reload and by `lw --check`.
-  Those failures name the pipeline and plugin.
+  Those failures name the pipeline and plugin; the files missing altogether
+  `lw --check` lists apart, and passes without under `--allow-missing`.
 
 Two listeners on one port pass validation; the second fails at bind and lw
 exits 1 ([Networking](networking.md#network-plugins)).

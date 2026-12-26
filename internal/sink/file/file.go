@@ -17,6 +17,16 @@ import (
 	"github.com/lixenwraith/log"
 )
 
+const (
+	// confirmBytes is the most written at once of entries whose source asks
+	// after them, each write waited for; the writer's own batches are as large
+	confirmBytes = 32 << 10
+
+	// retryInterval is between tries of a write that failed: a full disk is
+	// looked at again each time
+	retryInterval = 250 * time.Millisecond
+)
+
 func init() {
 	if err := plugin.RegisterSink("file", NewFileSinkPlugin); err != nil {
 		panic(fmt.Sprintf("failed to register file sink: %v", err))
@@ -128,6 +138,7 @@ func NewFileSinkPlugin(
 func (fs *FileSink) Capabilities() []core.Capability {
 	return []core.Capability{
 		core.CapSessionAware, // Single output session
+		core.CapConfirm,      // an entry is delivered once the file has it
 	}
 }
 
@@ -178,10 +189,18 @@ func (fs *FileSink) Stop() {
 		"directory", fs.config.Directory,
 		"name", fs.config.Name)
 
-	// The loop writes what is queued before the writer shuts down
+	// The loop writes what is queued before the writer shuts down. A disk that
+	// does not answer holds it no longer than it does a network sink.
 	close(fs.done)
 	if fs.started.Load() {
-		<-fs.exited
+		select {
+		case <-fs.exited:
+		case <-time.After(core.SinkFlushTimeout):
+			fs.logger.Warn("msg", "File sink's disk does not answer: stopped without the queued entries",
+				"component", "file_sink",
+				"instance_id", fs.id,
+				"queued", fs.input.Len())
+		}
 	}
 
 	if fs.session != nil {
@@ -229,16 +248,86 @@ func (fs *FileSink) GetStats() sink.SinkStats {
 	}
 }
 
-// write hands the writer the events' payloads, a batch a record, so a burst
+// write writes the events in their order: those whose source asks after them
+// are in the file before it goes on, the others are the writer's to write. False
+// once Stop ends the tries of a write that fails: what is left is then lost.
+func (fs *FileSink) write(events []core.TransportEvent) bool {
+	for len(events) > 0 {
+		asked, n := events[0].Entry.Receipt != nil, 1
+		for n < len(events) && (events[n].Entry.Receipt != nil) == asked {
+			n++
+		}
+		if !asked {
+			fs.hand(events[:n])
+		} else if left := fs.deliver(events[:n]); len(left) > 0 {
+			core.Settle(left, false)
+			core.Settle(events[n:], false)
+			return false
+		}
+		events = events[n:]
+	}
+	return true
+}
+
+// deliver writes the events, a batch at a time, and settles each batch once the
+// file has it. A batch the disk refuses is tried again until it takes it, but
+// for its entries whose peer waits: that one is told, and sends them again. It
+// returns the events left when Stop ended the tries.
+func (fs *FileSink) deliver(events []core.TransportEvent) []core.TransportEvent {
+	if cap(fs.batch) > 4*confirmBytes {
+		fs.batch = nil // a long entry's is not held
+	}
+	for len(events) > 0 {
+		if r := events[0].Entry.Receipt; r.Lost() {
+			r.Settle(1, false)
+			events = events[1:]
+			continue
+		}
+		n := 1
+		fs.batch = append(fs.batch[:0], events[0].Payload...)
+		for n < len(events) && len(fs.batch)+len(events[n].Payload) <= confirmBytes && !events[n].Entry.Receipt.Lost() {
+			fs.batch = append(fs.batch, events[n].Payload...)
+			n++
+		}
+		err := fs.writer.WriteLines(fs.batch)
+		if err == nil {
+			fs.totalProcessed.Add(uint64(n))
+			fs.lastProcessed.Store(time.Now())
+			core.Settle(events[:n], true)
+			events = events[n:]
+			continue
+		}
+		fs.diagnose(err.Error())
+		held := events[:0]
+		for _, event := range events[:n] {
+			if r := event.Entry.Receipt; r.Urgent {
+				r.Settle(1, false)
+			} else {
+				held = append(held, event)
+			}
+		}
+		if events = append(held, events[n:]...); len(held) == 0 {
+			continue
+		}
+		select {
+		case <-time.After(retryInterval):
+		case <-fs.done:
+			return events
+		}
+	}
+	return nil
+}
+
+// hand hands the writer the events' payloads, a batch a record, so a burst
 // takes one write and one slot of the writer's queue. The writer keeps what
 // it is handed until it writes it: an event's own payload when it comes
 // alone, else a copy of the batch, no larger than what it holds.
-func (fs *FileSink) write(events []core.TransportEvent) bool {
+func (fs *FileSink) hand(events []core.TransportEvent) {
 	if len(events) == 1 {
 		fs.writer.Write(events[0].Payload)
 		fs.totalProcessed.Add(1)
 		fs.lastProcessed.Store(time.Now())
-		return true
+		return
 	}
 	fs.batch, _ = sink.Batches(fs.batch, events, payload, func(batch []byte, n int) bool {
 		fs.writer.Write(bytes.Clone(batch))
@@ -246,7 +335,6 @@ func (fs *FileSink) write(events []core.TransportEvent) bool {
 		return true
 	})
 	fs.lastProcessed.Store(time.Now())
-	return true
 }
 
 func payload(dst []byte, event core.TransportEvent) []byte { return append(dst, event.Payload...) }

@@ -20,6 +20,7 @@ type LogEntry struct {
 	Message string          `json:"message"`
 	Fields  json.RawMessage `json:"fields,omitempty"`
 	RawSize int64           `json:"-"`
+	Receipt *Receipt        `json:"-"` // set by a source that asks what became of the entry
 }
 
 // Label is the entry's source as formats write it, prefixed with its origin
@@ -105,6 +106,7 @@ func (t *Tap) Offer(r Tapped) {
 	r.Event.Payload = clip(r.Event.Payload, TapEntryBytes)
 	e.Message, e.Fields = clip(e.Message, TapEntryBytes), clip(e.Fields, TapEntryBytes)
 	e.Level, e.Source, e.Node = clip(e.Level, TapNameBytes), clip(e.Source, TapNameBytes), clip(e.Node, TapNameBytes)
+	e.Receipt = nil // a viewer's copy settles nothing
 	select {
 	case t.ch <- r:
 	default:

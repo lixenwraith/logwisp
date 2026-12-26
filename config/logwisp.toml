@@ -201,6 +201,10 @@
 ## over 1 MiB, or one left unterminated for 2 s, is split.
 # raw = false
 # from = "end"                          # end|start: where a newly found file is read from
+## How far each file was delivered, kept in this file: after a stop, a reload or
+## a kill lw goes on from there. from is then for the first start alone. One file
+## a source, in a directory lw may write to.
+# position_file = ""                    # Example: "/var/lib/logwisp/app.places"
 
 ## Console source (stdin; one in the whole configuration). lw exits at end of
 ## input only when it is the configuration's only source.
@@ -273,6 +277,7 @@
 # buffer_size = 1000
 # max_body_bytes = 8388608              # Per-request cap (8 MiB)
 # read_timeout_ms = 30000
+# confirm_timeout_ms = 5000             # A batch is answered once the file and http_chain sinks have it; past this, 503: its sender sends it again
 # trust_node = true                     # false: label entries by remote address
 # [pipelines.plugin_sources.config.tls]
 # enabled = false
@@ -436,6 +441,7 @@
 # port = 9440                           # Required (example)
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits and reads its files later
 # dial_timeout_ms = 5000
 # write_timeout_ms = 5000
 # backoff_min_ms = 500
@@ -469,6 +475,7 @@
 # ingest_path = "/ingest"               # Starts with "/", clean (one trailing "/" allowed), none of { } % ? #; not "/auth"
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits and reads its files later
 # max_batch_count = 100
 # max_batch_bytes = 1048576
 # flush_interval_ms = 1000

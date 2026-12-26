@@ -14,6 +14,7 @@ complete -c lw -n $__lw_first -a tls -d 'A CA and certificates for TLS and mTLS'
 complete -c lw -n $__lw_first -a preset -d 'Show the pipeline a preset makes, as TOML'
 complete -c lw -n $__lw_first -a config -d 'Place the annotated default configuration'
 complete -c lw -n $__lw_first -a help -d 'Print the help and exit'
+complete -c lw -n 'not __lw_in auth; and not __lw_in tls; and not __lw_in preset; and not __lw_in config' -l allow-missing
 complete -c lw -n 'not __lw_in auth; and not __lw_in tls; and not __lw_in preset; and not __lw_in config' -l auto_reload
 complete -c lw -n 'not __lw_in auth; and not __lw_in tls; and not __lw_in preset; and not __lw_in config' -l check -o t
 complete -c lw -n 'not __lw_in auth; and not __lw_in tls; and not __lw_in preset; and not __lw_in config' -l color

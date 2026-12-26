@@ -14,7 +14,9 @@ hold back instead: `console` and `file` read later, `tcp_chain` stops reading
 a link, so TCP stalls the sink, which holds its line, and `http_chain`
 refuses a batch it has no room for with a `503` the sink retries. A full
 pipeline loses no entry at them; the edge counts what it cannot hold, and an
-entry a stop cuts off while it waits counts in `dropped_entries`.
+entry a stop cuts off while it waits counts in `dropped_entries`, unless its
+source sends it again. What a source promises of an entry's way past it:
+[Chaining](chaining.md#delivery-semantics).
 
 ---
 
@@ -32,6 +34,7 @@ pattern           = "*.log"
 check_interval_ms = 100
 raw               = false
 from              = "end"
+position_file     = "/var/lib/logwisp/myapp.places"
 ```
 
 Options, each as type and default:
@@ -43,7 +46,8 @@ Options, each as type and default:
   follows 4,096 files at most, the first by name: past that, one WARN, and the
   others matching wait for a watcher to end. Narrow the pattern, or split the
   directory between sources. A file's watcher stops once a scan no longer lists
-  it: removed, renamed away, or replaced by a directory.
+  it, removed, renamed away or replaced by a directory, and what it holds is
+  read.
 - `check_interval_ms` (int, `100`): directory rescan interval; minimum `10`.
   An open file is polled every 100 ms whatever this is. A scan reads the whole
   directory, so one that is slow, in a directory of very many files, is
@@ -51,12 +55,14 @@ Options, each as type and default:
 - `raw` (bool, `false`): never parse a line: the whole line is the message.
 - `from` (string, `end`): where a new watcher starts, `end` or `start` of the
   file.
+- `position_file` (string, none): a file that keeps how far each file was
+  delivered, for the next start to go on from: [below](#keeping-the-place).
+  One source each, in a directory not every user can write.
 
 **Behaviour**
 
 - Each matched file gets its own watcher, and its entries the file's base
-  name as `Source`. Watchers for files that disappear are stopped and removed
-  on the next scan.
+  name as `Source`.
 - A missing directory is waited for: INFO `Waiting for directory`, then
   `Directory readable` once a scan reads it. A directory or file that cannot be
   read is retried at each scan or poll, with WARN `Cannot read directory` or
@@ -72,10 +78,10 @@ Options, each as type and default:
   whole, however its writer buffers; left unterminated, it is sent as it is
   once the file has not grown for 2 s, and what is appended to it later is
   another entry.
-- A new watcher seeks to end-of-file. Positions live in memory only, so a
-  restart, or a reload that rebuilds (a signal, or an edit beyond flows),
-  resumes from the current end of each file, and content written meanwhile
-  is not read. A file created while lw runs gets its watcher
+- A new watcher seeks to end-of-file. Without a `position_file` positions live
+  in memory only, so a restart, or a reload that rebuilds (a signal, or an edit
+  beyond flows), resumes from the current end of each file, and content written
+  meanwhile is not read. A file created while lw runs gets its watcher
   at the next scan, so what it gained before then, `check_interval_ms` at
   most, is not read either. `from = "start"` instead reads each file whole
   when its watcher is created, which a process writing beside LogWisp needs, at
@@ -99,7 +105,8 @@ Options, each as type and default:
     after an INFO entry
     `Log rotation detected (#N): the file starts anew` with the file's name as
     `Source`, which reaches every sink (filter `Log rotation detected` out
-    where unwanted). The NULs `copytruncate` leaves when a writer that does
+    where unwanted). What was not read yet of a file `copytruncate` emptied is
+    read from its copy first. The NULs it leaves when a writer that does
     not append goes on at its old offset are skipped, unless the file stayed
     empty for a whole poll.
   - While the line read last is missing and the file still changes between
@@ -113,13 +120,17 @@ Options, each as type and default:
   When a rotation renames or removes the file, whatever the archive is
   called, lw reads it to its end before it follows the new file under the
   name, and on while its writer still appends before reopening the name, for
-  2 s at most: nothing written before the rotation is lost.
+  2 s at most, or a minute with a `position_file`: nothing written before the
+  rotation is lost. A file that came and went between two polls is found by its
+  archive's name, that of the one before it but for the digits, and read in its
+  turn, by their times.
 - A rotation that renames in place (a size-capped writer, a numbered logrotate
   chain shifting `app.log.1` to `app.log.2`) puts the same inode back under a
   name `pattern` also matches. The watcher there, new or already following
   that name, resumes where the file was read to: it reads only the tail an
   unfinished read left behind, never the whole archive a second time, and
-  the watcher it came from reads it no further.
+  the watcher it came from reads it no further. A copy that `copytruncate` puts
+  there is told by its lines, and none of them read again.
 - A line is parsed as JSON only when it is a non-empty object whose top-level
   keys are all drawn from `time`, `level`, `msg` and `fields` (the four an
   entry can carry), each named once, with any `level` or `msg` a string.
@@ -140,6 +151,30 @@ Options, each as type and default:
   With `format.type = "raw"` each line is written back with one `\n`, which
   carries records the envelope cannot hold but is not byte-exact; see
   [Formatters](formatters.md#raw).
+
+### Keeping the place
+
+With a `position_file` a source goes on where it was, after a stop, a reload or a
+`kill -9`: it reads what each file it knew held past the place, whatever the name
+a rotation gave that by now, then what came after it under the name, then the
+file there now. A place moves once the entries before it are delivered, by the
+sinks that can say ([Chaining](chaining.md#delivery-semantics)), so what was in
+flight comes again, and what a sink lost.
+
+- `from` is then for the files of the first start with this `directory` and
+  `pattern` alone. One found later is new, and read from its start.
+- A sink that cannot take an entry, its receiver down or its disk full, is waited
+  for: reading stops, and the files are the queue. Keep them as long as an outage
+  may last: one deleted, compressed or moved out of the directory before it was
+  delivered is lost, with WARN `The file read before the start is gone` at the
+  next start, which goes on with those that came after it.
+- A file is known by its inode and the lines before the place, so neither another
+  one under its name nor one that got its inode is taken for it.
+- The places are written when they move, every 100 ms at most: 4 KiB a file, in
+  place, and `0600` as each holds the last lines before it. A write that fails is a
+  WARN `Cannot keep the places read to` and tried again.
+- The file is locked, so a second lw, or another source, that names it does not
+  start. It is never followed itself.
 
 **Statistics**: `active_watchers`, and `watchers`, one map per followed file:
 `directory` (the file's path), `size`, `position`, `entries_read`,
@@ -355,6 +390,7 @@ ingest_path     = "/ingest"
 buffer_size     = 1000
 max_body_bytes  = 8388608
 read_timeout_ms = 30000
+confirm_timeout_ms = 5000
 trust_node      = true
 
 [pipelines.plugin_sources.config.tls]
@@ -380,10 +416,12 @@ Options, each as type and default:
   `#`, and `/auth` is reserved for the login.
 - `buffer_size` (int, `1000`): subscriber queue depth.
 - `max_body_bytes` (int, `8388608`): per-request body cap (8 MiB), and about
-  what a request holds in memory while its entries are published.
-  The bodies being read at once are bounded together at 64 times this, in
+  what a request holds in memory until it is answered.
+  The bodies held at once are bounded together at 64 times this, in
   bytes received: a batch past the bound gets `503`, which the sink retries.
 - `read_timeout_ms` (int, `30000`): full request read deadline.
+- `confirm_timeout_ms` (int, `5000`): how long a batch may wait until the `file`
+  and `http_chain` sinks of the pipeline have it; past it the batch gets `503`.
 - `acl` (table): as on `tcp_chain`, plus `requests_per_second_per_client`.
 
 **Behaviour**
@@ -408,13 +446,16 @@ Options, each as type and default:
   sink drops such a batch (`dropped_batches`) rather than retry it. A malformed
   *line* inside an otherwise clean transfer is skipped and counted in
   `parse_errors`.
-- A batch the pipeline cannot take whole gets `503`, publishing nothing, and
-  the sink retries it, logged as `Batch refused: the pipeline is full` and
-  counted in `rejected_requests`; one with more entries than `buffer_size` is
-  taken as it fits, the rest counted in `dropped_entries`.
 - Success is `204 No Content` with `X-Logwisp-Accepted` set to the number of
-  entries decoded. A batch still in flight when the source stops, past its
-  2 s shutdown bound, gets `503`, which the sink retries.
+  entries decoded. In a pipeline with a `file` or `http_chain` sink it comes once
+  every one of those has the batch; without, once the pipeline has.
+- A batch gets `503`, which the sink retries, where the pipeline has no room for
+  it whole, and then publishes nothing; where one of those sinks cannot write
+  it, or not in time, and what is left of it goes no further; and where the source
+  stops, past its 2 s bound. Each is counted in `rejected_requests` and logged,
+  the first a minute, as `Batch refused: ` with the reason. A batch with more
+  entries than `buffer_size` goes in as room comes, or, without such a sink, as
+  it fits, the rest counted in `dropped_entries`.
 - Sessions are cached per remote host + authenticated identity, and recreated
   after idle expiry: two identities sharing an address never share one.
   - The node label is the sender's to choose, so it is not in the key: a

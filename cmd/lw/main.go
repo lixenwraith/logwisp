@@ -75,7 +75,7 @@ func main() {
 	InitOutputHandler(cfg.Quiet)
 
 	if inv.on["check"] {
-		os.Exit(checkConfig(cfg))
+		os.Exit(checkConfig(cfg, inv.on["allow-missing"]))
 	}
 	if inv.on["dump"] {
 		os.Exit(dumpConfig(cfg, os.Stdout))

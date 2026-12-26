@@ -152,6 +152,7 @@ type FileSourceOptions struct {
 	CheckIntervalMS int64  `toml:"check_interval_ms" default:"100" lw:"min=10" help:"milliseconds between scans for files"`
 	Raw             bool   `toml:"raw" help:"keep the whole line as the message, never parse it"`
 	From            string `toml:"from" default:"end" lw:"enum=start|end" help:"where reading a newly found file starts"`
+	PositionFile    string `toml:"position_file" lw:"hint=file,zero=in memory" help:"file that keeps how far each file was delivered, so that a restart goes on from there; from is then for the files found at the first start alone, a later one being read from its start"`
 }
 
 type ConsoleSourceOptions struct {
@@ -172,16 +173,17 @@ type TCPChainSourceOptions struct {
 }
 
 type HTTPChainSourceOptions struct {
-	TLS           *TLSOptions  `toml:"tls" help:"TLS for the connections it accepts"`
-	Host          string       `toml:"host" default:"127.0.0.1" lw:"hint=host" help:"address to listen on, one family per listener: 127.0.0.1 or ::1 this machine only, 0.0.0.0 every IPv4 interface, :: every IPv6 interface"`
-	Port          int64        `toml:"port" lw:"required,min=1,max=65535" help:"port to listen on"`
-	IngestPath    string       `toml:"ingest_path" default:"/ingest" lw:"hint=path" help:"path batches are posted to"`
-	BufferSize    int64        `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
-	MaxBodyBytes  int64        `toml:"max_body_bytes" default:"8388608" lw:"min=1" help:"largest batch accepted"`
-	ReadTimeoutMS int64        `toml:"read_timeout_ms" default:"30000" lw:"min=1" help:"milliseconds to read a request"`
-	TrustNode     bool         `toml:"trust_node" default:"true" help:"keep the node label a peer declares; off, the label is its address"`
-	Auth          *AuthOptions `toml:"auth" help:"how peers authenticate: mtls by client certificate, scram by user and password"`
-	ACL           *ACLOptions  `toml:"acl" help:"client addresses admitted or refused, and per-client limits"`
+	TLS              *TLSOptions  `toml:"tls" help:"TLS for the connections it accepts"`
+	Host             string       `toml:"host" default:"127.0.0.1" lw:"hint=host" help:"address to listen on, one family per listener: 127.0.0.1 or ::1 this machine only, 0.0.0.0 every IPv4 interface, :: every IPv6 interface"`
+	Port             int64        `toml:"port" lw:"required,min=1,max=65535" help:"port to listen on"`
+	IngestPath       string       `toml:"ingest_path" default:"/ingest" lw:"hint=path" help:"path batches are posted to"`
+	BufferSize       int64        `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
+	MaxBodyBytes     int64        `toml:"max_body_bytes" default:"8388608" lw:"min=1" help:"largest batch accepted"`
+	ReadTimeoutMS    int64        `toml:"read_timeout_ms" default:"30000" lw:"min=1" help:"milliseconds to read a request"`
+	ConfirmTimeoutMS int64        `toml:"confirm_timeout_ms" default:"5000" lw:"min=1" help:"milliseconds a batch may wait until the file and http_chain sinks have it; past them it is refused, and its sender sends it again"`
+	TrustNode        bool         `toml:"trust_node" default:"true" help:"keep the node label a peer declares; off, the label is its address"`
+	Auth             *AuthOptions `toml:"auth" help:"how peers authenticate: mtls by client certificate, scram by user and password"`
+	ACL              *ACLOptions  `toml:"acl" help:"client addresses admitted or refused, and per-client limits"`
 }
 
 // --- Sinks ---
@@ -249,6 +251,7 @@ type TCPChainSinkOptions struct {
 	Host              string       `toml:"host" lw:"required,hint=host" help:"host of the tcp_chain source"`
 	Port              int64        `toml:"port" lw:"required,min=1,max=65535" help:"port of the tcp_chain source"`
 	BufferSize        int64        `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
+	OnFull            string       `toml:"on_full" default:"drop" lw:"enum=drop|wait" help:"what a full queue does: drop entries, or wait, so that the pipeline reads its files later"`
 	DialTimeoutMS     int64        `toml:"dial_timeout_ms" default:"5000" lw:"min=1" help:"milliseconds to connect"`
 	WriteTimeoutMS    int64        `toml:"write_timeout_ms" default:"5000" lw:"min=1" help:"milliseconds a write may take"`
 	BackoffMinMS      int64        `toml:"backoff_min_ms" default:"500" lw:"min=1" help:"first wait before reconnecting"`
@@ -265,6 +268,7 @@ type HTTPChainSinkOptions struct {
 	Port             int64        `toml:"port" lw:"required,min=1,max=65535" help:"port of the http_chain source"`
 	IngestPath       string       `toml:"ingest_path" default:"/ingest" lw:"hint=path" help:"path batches are posted to"`
 	BufferSize       int64        `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
+	OnFull           string       `toml:"on_full" default:"drop" lw:"enum=drop|wait" help:"what a full queue does: drop entries, or wait, so that the pipeline reads its files later"`
 	MaxBatchCount    int64        `toml:"max_batch_count" default:"100" lw:"min=1" help:"entries in a batch"`
 	MaxBatchBytes    int64        `toml:"max_batch_bytes" default:"1048576" lw:"min=1" help:"bytes in a batch"`
 	FlushIntervalMS  int64        `toml:"flush_interval_ms" default:"1000" lw:"min=1" help:"milliseconds before a partial batch is sent"`

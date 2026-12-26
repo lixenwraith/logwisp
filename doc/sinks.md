@@ -13,9 +13,17 @@ sibling sinks included. It waits for the `null`, `http` and `tcp` sinks too,
 which wait on nothing: `null` discards at once, and `http` and `tcp` drop an
 entry only for a client whose queue is full. Any other sink whose input queue
 is full drops the events offered, for itself only, counted as its
-`dropped_entries` in the pipeline's statistics and summed as the pipeline's
-`total_dropped_by_sink`. Events are offered a batch at a time, 256 at most: a
-queue under its `buffer_size` takes a batch whole, and a full one none of it.
+`dropped_entries` in the pipeline's statistics, summed as the pipeline's
+`total_dropped_by_sink`, and told in lw's log: WARN `Entries dropped at a sink's
+full queue`, one a minute at most with how many since the last. Events are
+offered a batch at a time, 256 at most: a queue under its `buffer_size` takes a
+batch whole, and a full one none of it.
+
+Two things make dispatch wait for these too: `on_full = "wait"` on a chain sink,
+and an entry whose source asks what became of it, the `file` source's with a
+`position_file` and the `http_chain` source's where the pipeline has a `file` or
+`http_chain` sink. Those two sinks answer it once the entry is written or
+delivered: [Chaining](chaining.md#delivery-semantics).
 
 The `console`, `file`, `http`, `tcp` and `tcp_chain` sinks write what is
 queued at once: whole entries, up to 4 KiB a write (a longer entry goes alone),
@@ -153,12 +161,19 @@ Options, each as type and default:
 
 The sink drives an internal writer configured for raw output with timestamps and
 levels disabled, so what lands on disk is exactly the formatted payload. On stop
-it hands the writer what is queued before closing the file.
+it writes what is queued before closing the file.
+
+Entries whose source asks after them are written up to 32 KiB at a time, and
+delivered once the file has them: whole, or not at all, so that they can be
+written again. While the disk refuses them the sink holds a `file` source's and
+tries every 250 ms, the disk looked at anew each time; an `http_chain` source is
+told at once, and its sender sends them again. Neither counts as dropped.
 
 What the writer fails at, a rotation or a disk short of `min_disk_free_mb`, is a
 WARN `File sink's writer failed` in lw's log, the first in a minute. A rotation
 that fails is tried again: until one succeeds the sink writes on in the file it
-could not rename, or drops (`dropped_records`) while none can be made.
+could not rename, or, while none can be made, drops (`dropped_records`) what no
+source asks after.
 
 **Statistics**: `directory`, `name`, `dropped_records`.
 
@@ -447,6 +462,10 @@ Options, each as type and default:
 - `port` (int, **required**): downstream port.
 - `node` (string, `os.Hostname()`): origin label stamped on first-hop entries.
 - `buffer_size` (int, `1000`): sink input queue depth.
+- `on_full` (string, `drop`): what a full queue does to the entries no source
+  asks after: `drop` them, or `wait`, and with it the whole pipeline, its other
+  sinks included, whose files are read later: they are then the queue. A `random`
+  source drops at itself then.
 - `dial_timeout_ms` (int, `5000`): TCP connect timeout.
 - `write_timeout_ms` (int, `5000`): per-write deadline.
 - `backoff_min_ms` (int, `500`): reconnect backoff floor.
@@ -475,6 +494,8 @@ Options, each as type and default:
   exponential backoff plus ±20 % jitter between attempts. The delay keeps
   growing until a link outlives `backoff_min_ms`, so a source that drops every
   link right after accepting it is not retried in a tight loop.
+- The protocol has no acknowledgement, so the sink cannot say what became of an
+  entry: a `file` source's place counts it as delivered once this queue has it.
 - On shutdown (a reload too) the sink delivers what is queued, connecting
   first if it must, within `write_timeout_ms`, at most 2 s; then the link
   closes and what is left is lost.
@@ -484,8 +505,7 @@ Options, each as type and default:
   and the next entry goes on a new one, dialled without a wait when the link
   outlived `backoff_min_ms`, as one a source's idle timeout closes did.
 - Because delivery blocks the sink's run loop during an outage, back-pressure
-  surfaces as a full input queue and is counted by the pipeline as
-  `total_dropped_by_sink`.
+  surfaces as a full input queue: `on_full`.
 - With TLS, dial and handshake are bounded together by
   `dial_timeout_ms` + 10 s.
 - Events arriving without a structured entry are wrapped from the formatted
@@ -531,7 +551,7 @@ key_file  = "/etc/logwisp/tls/client.key"
 
 Options, each as type and default:
 
-- `host`, `port`, `node`, `buffer_size`, `tls`, `auth`: as on
+- `host`, `port`, `node`, `buffer_size`, `on_full`, `tls`, `auth`: as on
   [tcp_chain](#tcp_chain).
 - `ingest_path` (string, `/ingest`): endpoint path; it starts with `/`, is
   clean (no `//`, `.` or `..` segment) and holds none of `{`, `}`, `%`, `?`,
@@ -539,7 +559,8 @@ Options, each as type and default:
 - `max_batch_count` (int, `100`): flush after this many entries.
 - `max_batch_bytes` (int, `1048576`): flush after this many bytes (1 MiB).
 - `flush_interval_ms` (int, `1000`): flush after this long.
-- `request_timeout_ms` (int, `10000`): covers dial, write, and response.
+- `request_timeout_ms` (int, `10000`): covers dial, write, and response, which
+  waits up to the source's `confirm_timeout_ms`.
 - `backoff_min_ms` (int, `500`): retry backoff floor.
 - `backoff_max_ms` (int, `30000`): retry backoff ceiling; below
   `backoff_min_ms` it is `30000`.
@@ -547,14 +568,17 @@ Options, each as type and default:
 **Behaviour**
 
 - Delivery: [Chaining](chaining.md#delivery-semantics); a retry logs WARN, a
-  dropped batch ERROR. An entry whose line would pass the sources' 1 MiB cap
-  is dropped and counted in `oversized`: sent, it would cost its whole batch.
+  dropped batch ERROR. Entries that an `http_chain` source took in go without
+  waiting for a fuller batch, and at a first failure back to their sender. An
+  entry whose line would pass the sources' 1 MiB cap is dropped and counted in
+  `oversized`: sent, it would cost its whole batch.
 - Under `scram` the sink logs in at `POST /auth` whenever it holds no token and
   sends `Authorization: Bearer <token>`. A failed login is retried like a
   transport error, holding the batch. The token is renewed ahead of its expiry;
-  a `401` on ingest (the source reloaded) drops it and the retry logs in again.
-  A `403` is permanent. A connection presenting a certificate other than the
-  one the login was bound to drops token and pin, and the retry logs in anew.
+  a `401` on ingest (the source reloaded) drops it, and the sink logs in again
+  and sends the batch at once: the backoff is for a source that does not answer.
+  So it does when a connection presents a certificate other than the one the
+  login was bound to, which drops token and pin. A `403` is permanent.
   A sink without `scram` facing a `scram` source gets `401` and drops every
   batch.
 - Redirects are never followed; a `3xx` is permanent too. Following one would
@@ -562,7 +586,7 @@ Options, each as type and default:
 - HTTP/2 is off by design; batched NDJSON POSTs gain nothing from it.
 - On shutdown (a reload too) the sink delivers what is queued and batched
   within `request_timeout_ms`, at most 2 s; each batch still undelivered then
-  is dropped and logged at WARN.
+  is dropped and logged at WARN, or left to a source that sends it again.
 
 **Statistics**: `target`, `node`, `tls`, `batches_sent`, `request_errors`,
 `dropped_batches`, `synthesized`, `oversized`, and the

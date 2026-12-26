@@ -67,6 +67,8 @@ pipelines have [their own flags](#pipelines):
   ([Configuration](configuration.md#file-location))
 - `-t`, `--check`: build every pipeline and plugin, bind nothing, report and
   exit; see [Usage Patterns](#usage-patterns)
+- `--allow-missing`: with `--check`, pass without the certificate, key and
+  password files that are missing, listing them
 - `--dump`: print the effective configuration, flags, environment and presets
   resolved into it, as TOML that `-c` reads back, and exit
 - `-T`, `--tui`: compose the pipelines on screen, then run or print them
@@ -440,12 +442,18 @@ binds no port, reads no stdin, and opens, reads or creates no log file; it
 prints `configuration ok: N pipeline(s)` and exits 0. Otherwise it prints
 every key's problem of each setting, flow stage, source, sink and pipeline,
 and the first broken rule between a table's keys, a line each named by its
-key's path, or else the first file that fails to open, and exits 1 (2 when a
-named file is missing, see [Exit Codes](#exit-codes)):
+key's path, or else the first plugin that cannot be built, and exits 1 (2 when a
+named configuration file is missing, see [Exit Codes](#exit-codes)).
+
+The certificate, key, CA, credentials and password files that are missing are
+listed apart, as `file missing: ` with the key's path and the file, every one, and
+the plugins that need none of them are built. They fail the check too, unless
+`--allow-missing` has it pass without them:
 
 ```bash
 lw --check -c /etc/logwisp/logwisp.toml
 lw --check --source file --sink tcp:port=70000
+lw --check --allow-missing -c logwisp.toml     # in a repository, or in its CI
 ```
 
 ```text

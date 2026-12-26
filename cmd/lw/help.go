@@ -33,6 +33,8 @@ Short options do not combine. lw takes options only.
                                 ~/.config/logwisp/logwisp.toml if it exists,
                                 else ./logwisp.toml)
   -t, --check                   Build every pipeline and plugin, report, exit
+      --allow-missing           With --check: list the certificate, key and
+                                password files that are missing, and pass
       --dump                    Print the effective configuration, exit
   -T, --tui                     Compose the pipelines on a full-screen
                                 terminal, starting from the ones lw would run

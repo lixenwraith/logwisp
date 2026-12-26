@@ -114,7 +114,8 @@ instance of a single type fails, naming both pipelines.
    unless a viewer's tap shows the payload: its events carry the entry
    alone, and `flow.total_formatted` does not count them.
 4. **Dispatch** offers a batch's events to every sink's input queue without
-   waiting, except to a sink declaring `CapBackpressure`.
+   waiting, except to a sink declaring `CapBackpressure`, and for events whose
+   source asks what becomes of them.
 
 A heartbeat joins at step 4: the flow writes it in its format with a
 structured `Entry`, and the pipeline offers it to the tap and dispatches it,
@@ -132,15 +133,41 @@ it.
 - `Message`: log content.
 - `Fields`: optional structured metadata as raw JSON.
 - `RawSize`: original byte size, used by the entry-size cap.
+- `Receipt`: set by a source that asks what became of the entry
+  ([below](#what-became-of-an-entry)); nil on the others.
 
 Carrying `Entry` alongside `Payload` is what makes chain sinks
 format-independent: a `tcp_chain` or `http_chain` sink re-serializes the
 structured entry rather than shipping whatever text the local formatter chose.
 
+### What became of an entry
+
+A source that asks gives the entries of a batch one `core.Receipt`. Whoever ends
+an entry's way settles it, once for each sink: the pipeline as delivered for one
+left out on purpose, or handed to a sink that cannot say, and as lost for one a
+stop cut off; a sink declaring `CapConfirm` (`file`, `http_chain`) once it has
+written or delivered it, or lost it. The last to settle runs the source's answer.
+A batch costs an atomic operation a sink, and one without a receipt nothing.
+
+- The receipts of what must arrive in its order share a `core.Run`. Once a part of
+  it is lost its source sends all from there again, so the pipeline and the sinks
+  leave out the rest: delivered, it would come before what was lost.
+- `Urgent` says that a peer waits for the answer. A sink then sends at once, and
+  says lost at a first failure. An entry of a source that can wait is held, and
+  tried again until a stop.
+- The `file` source with a `position_file` moves a file's place on disk past a
+  batch once it and all before it are delivered, and leaves it before one that is
+  lost: the next start sends from there. The `http_chain` source answers its
+  request.
+- The pipeline has an `http_chain` source ask only where one of its sinks can say
+  (`source.Asker`), and has a `file` source keep its last places once the sinks have
+  stopped (`source.Keeper`).
+
 ### Back-pressure and drops
 
-The drop policy is not configurable: **never block**, except where waiting
-loses nothing. Each stage drops and counts instead of waiting:
+An entry whose source asks after it is waited for at every stage. For the others
+the policy is to **never block**, except where waiting loses nothing or is asked
+for (`on_full = "wait"` on a chain sink). Each stage drops and counts instead:
 
 - Source → subscriber: a full queue drops the batch; source
   `dropped_entries`. Every source but random waits instead, or, as
@@ -149,7 +176,8 @@ loses nothing. Each stage drops and counts instead of waiting:
   `flow.total_dropped`.
 - Pipeline → sink: a full sink input drops the batch for that sink only; the
   sink's `dropped_entries` in the pipeline's `sinks`, summed as the pipeline's
-  `total_dropped_by_sink`, and shown on the sink's node by `lw --tui` while
+  `total_dropped_by_sink`, in lw's log as a WARN a minute, and shown on the
+  sink's node by `lw --tui` while
   it runs. A sink declaring `core.CapBackpressure` makes dispatch wait
   instead; `Stop` ends the wait. The console sink does, so a filter loses no
   line to a slow reader and its pipeline runs at the reader's pace, and so do
@@ -173,9 +201,10 @@ The chain sinks are the deliberate exceptions. The `tcp_chain` sink holds a
 line across reconnects until it is written or the sink stops (shutdown or
 reload, after `sink.FlushBound`); the `http_chain` sink retries a batch with
 backoff, and drops it only on a non-retryable response or on shutdown
-(`dropped_batches`). Either way a downstream outage propagates backwards as a
-full input buffer and surfaces as `total_dropped_by_sink` on the pipeline
-rather than as silent data loss inside the sink.
+(`dropped_batches`), and never what a source asks after. Either way a downstream
+outage propagates backwards as a full input buffer: it surfaces as
+`total_dropped_by_sink` on the pipeline, or stops the reading of a source that can
+wait, rather than as silent data loss inside the sink.
 
 ## Concurrency Model
 
@@ -206,8 +235,9 @@ rather than as silent data loss inside the sink.
 3. Stop all sinks concurrently: the file sink writes its queue; the console
    sink writes its own within 2 s, as nothing interrupts a write to a
    stalled stdout; network sinks deliver theirs within `sink.FlushBound`,
-   their write or request timeout when set below 2 s, else 2 s. Then cancel
-   the pipeline context.
+   their write or request timeout when set below 2 s, else 2 s. What they
+   leave is settled as lost. Then a `file` source writes its places, and the
+   pipeline context is canceled.
 
 A finite source ends on its own: the console source at the end of stdin. The
 run loop then returns and the pipeline's `Finished` channel closes; once every
@@ -290,7 +320,8 @@ bound once its listener closes, and the new service's listener on that address
 takes it over, so a client connecting meanwhile waits in the backlog;
 `core.ReleaseIdle` then closes the sockets of addresses the new service
 dropped. All clients are disconnected, and a file source reads from where its
-`from` says again.
+`from` says again, or goes on from its `position_file`, which the new source opens
+as it starts, after the old one has closed it.
 Application logging is configured once at startup and is **not** re-applied
 on reload. The `lw --tui` screen takes the same paths, giving each new
 service the screen's tap before it starts: `t` after an edit swaps flows as a
@@ -420,5 +451,20 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
   ```
 - `http_chain` trades latency for efficiency: entries wait up to
   `flush_interval_ms` (default 1 s) before a batch is sent.
+- What it costs to say what became of an entry: 500k lines of 120 bytes in batches
+  of 100, median of nine runs (seven with four senders), same machine. *Kept* is
+  with a `position_file` and `on_full = "wait"`; lw answers `http_chain` batches
+  after the write in any case, so one sender that waits for each answer sends
+  less, and four no less.
+
+  ```
+                                         v0.48.0   v0.49.0      kept
+  file to http_chain, lines/s               320k      340k      381k
+    allocations a line                      1.64      1.64      1.67
+  http_chain to file, one sender            286k      243k
+    four senders                            436k      437k
+    allocations a line                      1.85      1.86
+  1000 quiet files, share of one core       4.3%      4.0%      5.5%
+  ```
 - Scale out with more pipelines per process, more sinks per pipeline, or more
   nodes chained together.
