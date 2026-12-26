@@ -31,11 +31,12 @@ streams, or downstream LogWisp nodes.
 - **Isolated sinks**: a stalled sink drops and counts its own events rather
   than stalling the pipeline or its sibling sinks; only the console sink
   waits on its reader, so a filter loses no line to a slow one
-- **Delivered, or sent again, where asked for**: a `file` source with a
+- **Delivered, or sent again**: a chain sink holds each batch until its
+  receiver answers, over TCP or HTTP, and a receiver that comes late gets no
+  more than the sender's queue held. Where asked for, a `file` source with a
   `position_file` goes on where each file was delivered, after a stop, a reload
-  or a `kill -9`; an `http_chain` source with `confirm` says yes once the batch
-  is written; a sink with `on_full = "wait"` is waited for. Without them
-  nothing waits and nothing is sent twice
+  or a `kill -9`; a chain source with `confirm` says yes once the batch is
+  written; a sink with `on_full = "wait"` is waited for, a minute unless set
   ([what a chain promises](doc/chaining.md#delivery-semantics))
 - **Hot reload** via `SIGHUP`/`SIGUSR1` or a config file watch, with the new
   configuration validated before the old service is torn down; a watched edit

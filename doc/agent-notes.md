@@ -91,3 +91,11 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
 - A sender that measures an `http_chain` source waits for each answer and sends a
   `503` again, as the sink does: one that posts on measures the refusals. Builds
   alternate, as a run's rate moves by a tenth on a shared machine.
+- A link that only writes cannot tell a receiver that hangs from one that reads:
+  the kernel takes what is written until its buffers fill. Stop the receiver
+  (`kill -STOP`), write for some seconds, then kill it: what arrives after shows
+  whether the sender held what nobody answered for.
+- A sender that waits for an answer runs in turns with its receiver, and loses
+  the half it gained by encoding while the other decodes. Building the next
+  batch while the last is on its way gave a seventh back; a batch of 256 where
+  it was 100 gave a third more.

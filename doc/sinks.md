@@ -19,14 +19,15 @@ full queue`, one a minute at most with how many since the last. Events are
 offered a batch at a time, 256 at most: a queue under its `buffer_size` takes a
 batch whole, and a full one none of it.
 
-`on_full = "wait"` on a `file` or chain sink makes dispatch wait for it too.
-Nothing else does: an entry whose source asks what became of it, a `file`
-source's with a `position_file` or an `http_chain` source's with `confirm`, is
-dropped at a full queue as any other, counted, and done with. The `file` and
-`http_chain` sinks answer for one they take once it is written or delivered:
+`on_full = "wait"` on a `file` or chain sink makes dispatch wait for it too, for
+no longer than `wait_timeout_ms` while it delivers nothing. Nothing else does:
+an entry whose source asks what became of it, a `file` source's with a
+`position_file` or a chain source's with `confirm`, is dropped at a full queue
+as any other, counted, and done with. The `file` and chain sinks answer for one
+they take once it is written or delivered:
 [Chaining](chaining.md#delivery-semantics).
 
-The `console`, `file`, `http`, `tcp` and `tcp_chain` sinks write what is
+The `console`, `file`, `http` and `tcp` sinks write what is
 queued at once: whole entries, up to 4 KiB a write (a longer entry goes alone),
 so a burst costs one write and not one per entry, and a Linux pipe takes each
 whole.
@@ -160,6 +161,11 @@ Options, each as type and default:
   counted, or `wait`, and with it the whole pipeline. A sink that waits has
   every entry in the file before it takes the next, and hands the writer none
   to drop.
+- `wait_timeout_ms` (int, `60000`): with `on_full = "wait"`, how long the
+  pipeline waits while the disk refuses every write. Past it the sink lets the
+  pipeline go on, with a WARN, and its full queue drops as any other, until it
+  writes again. `0` waits without end: an outage then stops the pipeline for
+  as long as it lasts, and all it held back comes at once after it.
 - `flush_interval_ms` (int, `100`): forced flush interval: the file is synced
   to disk at most this often, and only when written since; an idle sink makes
   no fsync calls.
@@ -172,8 +178,8 @@ Entries whose source asks after them, and every entry of a sink that waits,
 are written up to 32 KiB at a time, and delivered once the file has them: whole,
 or not at all, so that they can be written again. While the disk refuses them
 the sink holds them and tries every 250 ms, the disk looked at anew each time,
-and its queue fills behind them: `on_full`. An `http_chain` source that confirms
-is told instead, at once and until the next try, and its sender sends them
+and its queue fills behind them: `on_full`. A chain source that confirms is
+told instead, at once and until the next try, and its sender sends them
 again. Neither counts as dropped. A write that failed partway is cut off the
 file again: whoever follows the file may see it shorten by those lines.
 
@@ -438,7 +444,8 @@ Options, each as type and default:
 ## tcp_chain
 
 Forwards structured entries to a downstream LogWisp `tcp_chain` source over one
-persistent connection. See [Chaining](chaining.md).
+persistent connection: a batch at a time, held until the source answers. See
+[Chaining](chaining.md).
 
 ```toml
 [[pipelines.plugin_sinks]]
@@ -449,8 +456,10 @@ host                 = "relay.example.org"
 port                 = 15801
 node                 = "edge-01"
 buffer_size          = 1000
+max_batch_count      = 256
+max_batch_bytes      = 1048576
 dial_timeout_ms      = 5000
-write_timeout_ms     = 5000
+request_timeout_ms   = 10000
 backoff_min_ms       = 500
 backoff_max_ms       = 30000
 keep_alive           = true
@@ -474,10 +483,19 @@ Options, each as type and default:
   counted, or `wait`, and with it the whole pipeline, its other sinks included.
   A source that can reads later then: a `file` source its files, which are the
   queue. A `random` source drops at itself.
+- `wait_timeout_ms` (int, `60000`): with `on_full = "wait"`, how long the
+  pipeline waits while the sink delivers nothing. Past it the sink lets the
+  pipeline go on, with a WARN, and its full queue drops as any other, until it
+  delivers again. `0` waits without end: an outage then stops the pipeline for
+  as long as it lasts, and all it held back comes at once after it.
+- `max_batch_count` (int, `256`): entries in a batch at most; keep it under the
+  source's `buffer_size`, which takes a batch whole.
+- `max_batch_bytes` (int, `1048576`): bytes in a batch at most (1 MiB).
 - `dial_timeout_ms` (int, `5000`): TCP connect timeout.
-- `write_timeout_ms` (int, `5000`): per-write deadline.
-- `backoff_min_ms` (int, `500`): reconnect backoff floor.
-- `backoff_max_ms` (int, `30000`): reconnect backoff ceiling; below
+- `request_timeout_ms` (int, `10000`): covers a batch's write and the source's
+  answer, which a source that confirms holds up to its `confirm_timeout_ms`.
+- `backoff_min_ms` (int, `500`): retry backoff floor.
+- `backoff_max_ms` (int, `30000`): retry backoff ceiling; below
   `backoff_min_ms` it is `30000`.
 - `keep_alive` (bool, `true`): TCP keep-alive probes after
   `keep_alive_period_ms` idle; `false` sends none.
@@ -488,43 +506,38 @@ Options, each as type and default:
 
 **Behaviour**
 
-- The connection is established lazily, so pipeline start does not depend on the
-  downstream being up.
+- The connection is established with the first batch, so pipeline start does
+  not depend on the downstream being up.
 - Under `scram` the hello carries the login, and the link counts as established
   only once the server's final message proves it holds the user's verifier. The
   exchange is bounded at 10 s and cut short by shutdown.
 - A refusal (`authentication failed`, `authentication not enabled`, `no
   challenge within 10s`) or a server failing its CA or pin is logged at WARN
-  as `Chain connect refused` on every attempt; other connect failures log at
-  DEBUG as `Chain connect failed`. Both retry under the normal backoff.
-- Each entry is serialized as one canonical JSON line. Delivery holds the line
-  across reconnects until the socket accepts it or the process shuts down, with
-  exponential backoff plus ±20 % jitter between attempts. The delay keeps
-  growing until a link outlives `backoff_min_ms`, so a source that drops every
-  link right after accepting it is not retried in a tight loop.
-- The protocol has no acknowledgement, so the sink cannot say what became of an
-  entry: a `file` source's place counts it as delivered once this queue has it.
+  as `Chain connect refused` on every attempt; any failure is a WARN `Chain
+  batch delivery failed` with its cause, and retried under the backoff.
+- Delivery: [Chaining](chaining.md#delivery-semantics), as on
+  [http_chain](#http_chain) but for the framing. What is queued goes at once,
+  as one batch or several, and the next waits for the answer, the one after
+  being built meanwhile. A batch not answered within `request_timeout_ms`, as
+  by a source that hangs, ends the link and goes again on a new one.
+- A link its source closed while it idled, as the source's `read_timeout_ms`
+  does, is dialed again with the next batch, at once and without a failure. A
+  line in place of an answer is a refusal (a sink without `scram` facing a
+  `scram` source), logged at WARN as `Chain link refused`.
 - On shutdown (a reload too) the sink delivers what is queued, connecting
-  first if it must, within `write_timeout_ms`, at most 2 s; then the link
-  closes and what is left is lost.
-- A source never writes once a link is up, so the sink watches each link: a
-  line from the source is a refusal (a sink without `scram` facing a `scram`
-  source), logged at WARN as `Chain link refused`; EOF ends the link at once,
-  and the next entry goes on a new one, dialled without a wait when the link
-  outlived `backoff_min_ms`, as one a source's idle timeout closes did.
-- Because delivery blocks the sink's run loop during an outage, back-pressure
-  surfaces as a full input queue: `on_full`.
+  first if it must, within `request_timeout_ms`, at most 2 s; then the link
+  closes and what is left is lost, or left to a source that sends it again.
 - With TLS, dial and handshake are bounded together by
   `dial_timeout_ms` + 10 s.
 - Events arriving without a structured entry are wrapped from the formatted
   payload and counted in `synthesized`.
 - An entry whose line would pass the sources' 1 MiB cap, as escapes can make a
   shorter one do, is dropped and counted in `oversized`: sent, it would cost
-  the link the entries written behind it.
+  its whole batch.
 
 **Statistics**: `target`, `node`, `tls`, `connected`, `reconnects`,
-`write_errors`, `synthesized`, `oversized`, and the
-[auth keys](sources.md#source-statistics).
+`batches_sent`, `request_errors`, `dropped_batches`, `synthesized`,
+`oversized`, and the [auth keys](sources.md#source-statistics).
 
 ---
 
@@ -559,13 +572,12 @@ key_file  = "/etc/logwisp/tls/client.key"
 
 Options, each as type and default:
 
-- `host`, `port`, `node`, `buffer_size`, `on_full`, `tls`, `auth`: as on
-  [tcp_chain](#tcp_chain).
+- `host`, `port`, `node`, `buffer_size`, `on_full`, `wait_timeout_ms`,
+  `max_batch_bytes`, `tls`, `auth`: as on [tcp_chain](#tcp_chain).
 - `ingest_path` (string, `/ingest`): endpoint path; it starts with `/`, is
   clean (no `//`, `.` or `..` segment) and holds none of `{`, `}`, `%`, `?`,
   `#`, and `/auth` is reserved for the login.
 - `max_batch_count` (int, `100`): flush after this many entries.
-- `max_batch_bytes` (int, `1048576`): flush after this many bytes (1 MiB).
 - `flush_interval_ms` (int, `1000`): flush after this long.
 - `request_timeout_ms` (int, `10000`): covers dial, write, and response, which
   a source that confirms holds up to its `confirm_timeout_ms`.
@@ -578,7 +590,7 @@ Options, each as type and default:
 - Delivery: [Chaining](chaining.md#delivery-semantics); a retry logs WARN, a
   dropped batch ERROR. A batch is held and tried again until it is answered,
   the queue filling behind it (`on_full`); one refused for good is dropped,
-  whoever asks after it. Entries that a confirming `http_chain` source took in
+  whoever asks after it. Entries that a confirming chain source took in
   go alone, without waiting for a fuller batch, for as long as their sender
   waits, and at a first failure back to it; those that come within the backoff
   of such a failure go back unsent. An entry whose line would pass the sources'

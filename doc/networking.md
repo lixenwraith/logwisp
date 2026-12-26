@@ -133,7 +133,7 @@ are not counted); `0` means unlimited.
 
 The `http_chain` source has no connection cap; it bounds work with
 `max_body_bytes`, 64 times that for the bodies it reads at once, and
-`read_timeout_ms` instead. One that confirms holds a request up to
+`read_timeout_ms` instead. A chain source that confirms holds a batch up to
 `confirm_timeout_ms` longer, without its body: where peers are not trusted,
 cap what each may hold open (`acl.max_connections_per_client`).
 
@@ -320,9 +320,8 @@ preamble, headers, and entry encoding.
   listener's log — a peer without `scram` reached a `scram` listener; a client
   that sends nothing logs `read hello: … i/o timeout` after 10 s instead. A
   `tcp_chain` sink without `scram` logs WARN `Chain link refused` with that
-  reason and retries under growing backoff; what it wrote before reading the
-  refusal is lost. An `http_chain` sink without `scram` gets `401` and drops
-  every batch.
+  reason and retries under growing backoff, holding its batch. An `http_chain`
+  sink without `scram` gets `401` and drops every batch.
 
 **`401` on HTTP under `scram`**
 - An `http_chain` sink renews its token before it expires, so a `401` means
@@ -357,8 +356,10 @@ preamble, headers, and entry encoding.
   `last_auth_error`.
 - A version skew: `tcp_chain` logs WARN `Rejected chain connection`
   (unsupported protocol version), counted only under `scram`, in
-  `auth_rejected`; `http_chain` answers `400`, logs WARN `Rejected chain
-  request` and counts `rejected_requests`.
+  `auth_rejected`, as between a sink and a source on either side of v0.50.0,
+  which changed its framing: upgrade both ends of a `tcp_chain` link together.
+  `http_chain` answers `400`, logs WARN `Rejected chain request` and counts
+  `rejected_requests`.
 - On `http_chain`, remember entries wait up to `flush_interval_ms` before a
   batch is sent.
 

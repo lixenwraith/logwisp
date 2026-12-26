@@ -213,40 +213,6 @@ and the composer's JSON: `max_size_mb = "5"` loads there and is refused as
 `interval_ms = "1000"`. Closes with a file's plugin options taking their TOML
 type alone, specs and JSON converting as now; the choice is whether to.
 
-## Chaining
-
-### Acknowledge entries on `tcp_chain`
-
-- Priority: P2
-- Status: needs decision
-- Affected files: `internal/chain/proto.go`,
-  `internal/sink/tcpchain/tcpchain.go`, `internal/source/tcpchain/tcpchain.go`
-
-The protocol has no answer, so what is in flight when a link breaks is lost, and
-a `file` source's place moves once the sink's queue has an entry. The choice is
-whether it gets one: `http_chain` has it, and a second one is a second resend to
-keep bounded. Taken, an optional field in the `Hello`, answered by the source,
-would have it write back how many lines its pipeline's sink has, and the sink
-keep those not yet counted, up to a bound, to send them first on the next link.
-Closes with both plugins on `core.Receipt` under `confirm`, as the `http_chain`
-ones are, and `test/delivery-test.sh` run over both transports.
-
-### Fan a confirmed batch out without repeats
-
-- Priority: P3
-- Status: needs decision
-- Affected files: `internal/chain/proto.go`, `internal/core/receipt.go`,
-  `internal/pipeline/pipeline.go`, `internal/sink/httpchain/httpchain.go`,
-  `internal/source/httpchain/httpchain.go`, `internal/config/validate.go`
-
-A source that confirms takes one sink, which the load checks: a batch one of
-several lost is sent again, and would repeat in those that have it for as long as
-that one has not. A batch's id in a header, and the source keeping which sinks had
-that batch whole, would let dispatch pass them over at the next try. The choice is
-whether a relay that archives and forwards in one pipeline is worth that state,
-two pipelines doing it today. Closes with the load's rule gone, and a relay's
-archive holding each line once while its next hop is down.
-
 ## Performance
 
 [Architecture](architecture.md#performance-notes) holds what was measured.
