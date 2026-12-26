@@ -213,6 +213,23 @@ and the composer's JSON: `max_size_mb = "5"` loads there and is refused as
 `interval_ms = "1000"`. Closes with a file's plugin options taking their TOML
 type alone, specs and JSON converting as now; the choice is whether to.
 
+## Sources
+
+### Cap what a file source reads again from the start
+
+- Priority: P2
+- Status: backlog
+- Affected files: `internal/config/config.go`, `internal/source/file/file.go`,
+  `internal/source/file/file_watcher.go`
+
+A `file` source with `from = "start"` and no `position_file` reads its files
+whole at every start and reload, and a chain sink sends them again: lw warns
+of it at start and caps nothing. What a late receiver gets is bounded by its
+sender's queue; this read is not. Closes with an option that bounds how much
+of a file already there is read at a start, shaped to match lixen.com's
+requirement, where a whole copy heals a gap; its unit and default are chosen
+then.
+
 ## Performance
 
 [Architecture](architecture.md#performance-notes) holds what was measured.
