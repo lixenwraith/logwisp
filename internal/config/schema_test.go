@@ -163,15 +163,23 @@ func TestValidateConfigNamesThePath(t *testing.T) {
 }
 
 // No two writers share files: a file sink takes neither lw's own log's
-// directory and name nor another file sink's, however the path is spelled
+// directory and name nor another file sink's, nor a file source the file another
+// keeps its places in, however the path is spelled
 func TestNoTwoWritersShareFiles(t *testing.T) {
 	sink := func(id, dir, name string) PluginSinkConfig {
 		return PluginSinkConfig{ID: id, Type: "file", Config: map[string]any{"directory": dir, "name": name}}
 	}
+	source := func(id string, options map[string]any) PluginSourceConfig {
+		options["directory"] = "/var/log/app"
+		return PluginSourceConfig{ID: id, Type: "file", Config: options}
+	}
 	cfg := &Config{Color: "auto", Logging: &LogConfig{Output: "file", Level: "info", File: &LogFileConfig{Directory: "./log", Name: "logwisp"}},
-		Pipelines: []PipelineConfig{{Name: "p", Flow: &FlowConfig{}, PluginSources: []PluginSourceConfig{{ID: "in", Type: "null"}},
+		Pipelines: []PipelineConfig{{Name: "p", Flow: &FlowConfig{},
+			PluginSources: []PluginSourceConfig{source("in", map[string]any{}), source("other", map[string]any{}),
+				source("kept", map[string]any{"position_file": "/var/lib/lw/app"}), source("same", map[string]any{"position_file": "/var/lib/lw/./app"})},
 			PluginSinks: []PluginSinkConfig{sink("own", "log", "logwisp"), sink("a", "/var/log/lw", "app"), sink("b", "/var/log/lw/", "app"), sink("c", "/var/log/lw", "other")}}}}
-	want := "pipelines[0].plugin_sinks[own].config.name: logging.file writes these files already; give this sink another name or directory\n" +
+	want := "pipelines[0].plugin_sources[same].config.position_file: pipelines[0].plugin_sources[kept] writes this file already; give this source another\n" +
+		"pipelines[0].plugin_sinks[own].config.name: logging.file writes these files already; give this sink another name or directory\n" +
 		"pipelines[0].plugin_sinks[b].config.name: pipelines[0].plugin_sinks[a] writes these files already; give this sink another name or directory"
 	if err := ValidateConfig(cfg); err == nil || err.Error() != want {
 		t.Fatalf("err = %v\nwant %s", err, want)

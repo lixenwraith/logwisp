@@ -152,6 +152,7 @@ type FileSourceOptions struct {
 	CheckIntervalMS int64  `toml:"check_interval_ms" default:"100" lw:"min=10" help:"milliseconds between scans for files"`
 	Raw             bool   `toml:"raw" help:"keep the whole line as the message, never parse it"`
 	From            string `toml:"from" default:"end" lw:"enum=start|end" help:"where reading a newly found file starts"`
+	PositionFile    string `toml:"position_file" lw:"hint=file,zero=in memory" help:"file that keeps how far each file was delivered, so that a restart goes on from there; from is then for the files found at the first start alone, a later one being read from its start"`
 }
 
 type ConsoleSourceOptions struct {

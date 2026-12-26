@@ -39,7 +39,7 @@ func ValidateConfig(cfg *Config) error {
 			errs = append(errs, checkTags(reflect.ValueOf(l.File).Elem(), "logging.file."))
 		}
 		if (l.Output == "file" || l.Output == "all") && l.File != nil {
-			writers[writes(l.File.Directory, l.File.Name)] = "logging.file"
+			writers[writes(l.File.Directory, l.File.Name+".log")] = "logging.file"
 			if err := checkSizes(l.File.MaxSizeMB, l.File.MaxTotalSizeMB); err != nil {
 				errs = append(errs, At("logging.file", err))
 			}
@@ -53,8 +53,8 @@ func ValidatePipelines(pipelines []PipelineConfig) error {
 	return validatePipelines(pipelines, map[string]string{})
 }
 
-// writes is the files a log writer makes in directory under name, as a key:
-// two writers sharing it would rotate, and delete, each other's
+// writes is the file written in directory under name, as a key: two log writers
+// sharing one would rotate, and delete, each other's
 func writes(directory, name string) string {
 	dir, err := filepath.Abs(ExpandHome(directory))
 	if err != nil {
@@ -63,8 +63,8 @@ func writes(directory, name string) string {
 	return filepath.Join(dir, name)
 }
 
-// validatePipelines checks the pipelines; writers holds the files written
-// already, by the path of what writes them
+// validatePipelines checks the pipelines; writers holds what writes a file
+// already, by the file
 func validatePipelines(pipelines []PipelineConfig, writers map[string]string) error {
 	if len(pipelines) == 0 {
 		return fmt.Errorf("no pipelines configured")
@@ -110,10 +110,22 @@ func validatePipelines(pipelines []PipelineConfig, writers map[string]string) er
 				v, err := decode(role, typ, m)
 				if err != nil {
 					at(path+".config", err)
-				} else if o, ok := v.(*FileSinkOptions); ok {
-					key := writes(o.Directory, o.Name)
+					break
+				}
+				switch o := v.(type) {
+				case *FileSinkOptions:
+					key := writes(o.Directory, o.Name+".log")
 					if first, taken := writers[key]; taken {
 						at(path+".config.name", fmt.Errorf("%s writes these files already; give this sink another name or directory", first))
+					}
+					writers[key] = cmp.Or(writers[key], path)
+				case *FileSourceOptions:
+					if o.PositionFile == "" {
+						break
+					}
+					key := writes(o.PositionFile, "")
+					if first, taken := writers[key]; taken {
+						at(path+".config.position_file", fmt.Errorf("%s writes this file already; give this source another", first))
 					}
 					writers[key] = cmp.Or(writers[key], path)
 				}

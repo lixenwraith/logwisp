@@ -2,11 +2,14 @@ package file
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -186,7 +189,6 @@ func TestFIFOUnderThePatternIsNotWaitedOn(t *testing.T) {
 	}
 	done := make(chan error)
 	go func() {
-		source.readPosition(fifo)
 		w := newFileWatcher(&source.dir, fifo, true, false, func([]core.LogEntry) {}, log.NewLogger())
 		done <- w.initPosition()
 	}()
@@ -256,16 +258,21 @@ func TestLinkIsFollowedOnlyWithinTheDirectory(t *testing.T) {
 	}
 }
 
+// The watcher of a deleted file ends once what it holds is read
 func TestStoppedWatcherReturnsNormally(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
-	testutil.WriteFile(t, path, "")
-	watcher := newFileWatcher(dirOf(t, path), path, true, true, func([]core.LogEntry) {}, nil)
+	testutil.WriteFile(t, path, "last\n")
+	var got []string
+	watcher := newFileWatcher(dirOf(t, path), path, true, true, each(func(e core.LogEntry) { got = append(got, e.Message) }), log.NewLogger())
+	if err := errors.Join(watcher.initPosition(), os.Remove(path)); err != nil {
+		t.Fatal(err)
+	}
 	watcher.stop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := watcher.watch(ctx); err != nil {
-		t.Fatalf("stopped watcher returned error: %v", err)
+	if err := watcher.watch(ctx); err != nil || !slices.Equal(got, []string{"last"}) {
+		t.Fatalf("stopped watcher returned %v having read %q", err, got)
 	}
 }
 
@@ -308,41 +315,53 @@ func TestLongLineContinuesInTheNextEntry(t *testing.T) {
 	}
 }
 
-// A rotated file reappears under its archive name with the same inode. Its
-// replacement watcher resumes where the original stopped, so a `from = "start"`
-// source does not re-emit every record the file already delivered.
+// follower makes a watcher of source's, as it does, whose messages go to got; it
+// reads a file it finds from its start
+func follower(source *FileSource, path string, got *[]string) *fileWatcher {
+	w := newFileWatcher(&source.dir, path, true, true, each(func(e core.LogEntry) { *got = append(*got, e.Message) }), log.NewLogger())
+	w.readers, w.awaited = &source.readers, source.awaited
+	source.watchers[path] = w
+	return w
+}
+
+// A rotated file reappears under its archive name with the same inode: its
+// watcher there waits until the one reading it lets it go, then goes on where
+// that one got, so a `from = "start"` source replays nothing. A file no watcher
+// has read, or one with the inode a deleted file freed, is read from its start.
 func TestRotatedFileResumesInsteadOfReplaying(t *testing.T) {
 	dir := t.TempDir()
-	active := filepath.Join(dir, "session.jsonl")
+	active, archive := filepath.Join(dir, "session.jsonl"), filepath.Join(dir, "session_260916_120000.jsonl")
 	testutil.WriteFile(t, active, "one\ntwo\n")
-	info, err := os.Stat(active)
-	if err != nil {
+	var got []string
+	source := &FileSource{watchers: map[string]*fileWatcher{}}
+	source.dir.Store(dirOf(t, active).Load())
+	first, second := follower(source, active, &got), follower(source, archive, &got)
+	if err := first.checkFile(); err != nil {
 		t.Fatal(err)
 	}
-	inode := info.Sys().(*syscall.Stat_t).Ino
-
-	archive := filepath.Join(dir, "session_260916_120000.jsonl")
 	if err := os.Rename(active, archive); err != nil {
 		t.Fatal(err)
 	}
-
-	root := dirOf(t, archive).Load()
-	for name, watcher := range map[string]*fileWatcher{
-		"still tailing the renamed inode": {inode: inode, position: 8},
-		"already moved on from it":        {inode: 99, prevInode: inode, prevPosition: 8},
-	} {
-		source := &FileSource{watchers: map[string]*fileWatcher{active: watcher}}
-		source.dir.Store(root)
-		position, ok := source.readPosition(archive)
-		if !ok || position != 8 {
-			t.Errorf("%s: position = %d, ok = %v, want 8, true", name, position, ok)
-		}
+	if err := second.initPosition(); !errors.Is(err, errBusy) {
+		t.Fatalf("the archive while its first watcher has it: %v, want %v", err, errBusy)
+	}
+	testutil.WriteFile(t, active, "three\n")
+	if err := errors.Join(first.checkFile(), first.checkFile(), second.initPosition(), second.checkFile()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"one", "two", "Log rotation detected (#1): the file starts anew", "three"}; !slices.Equal(got, want) {
+		t.Errorf("read %q, want %q", got, want)
+	}
+	if second.position != 8 {
+		t.Errorf("the archive's watcher starts at %d, want 8", second.position)
 	}
 
-	unrelated := &FileSource{watchers: map[string]*fileWatcher{active: {inode: 99}}}
-	unrelated.dir.Store(root)
-	if _, ok := unrelated.readPosition(archive); ok {
-		t.Error("a file no watcher has read was treated as rotated")
+	second.letGo("")
+	testutil.WriteFile(t, archive, "another file\n") // the same inode
+	got = nil
+	third := follower(source, archive, &got)
+	if err := errors.Join(third.initPosition(), third.checkFile()); err != nil || !slices.Equal(got, []string{"another file"}) {
+		t.Errorf("a file with a freed inode: read %q, %v", got, err)
 	}
 }
 
@@ -539,61 +558,10 @@ func TestRotatedFileIsReadFromItsStart(t *testing.T) {
 	}
 }
 
-// readTo answers only for files the watcher has read: never the inode an
-// editor's save freed, and while a check holds a replaced file, the one renamed
-// away, not its replacement
-func TestReadToAnswersOnlyForFilesRead(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "messages")
-	inode := func(name string) uint64 {
-		info, err := os.Stat(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return inodeOf(info)
-	}
-	text := lines(14, 0, 20)
-	testutil.WriteFile(t, path, text)
-	w := newFileWatcher(dirOf(t, path), path, true, false, func([]core.LogEntry) {}, log.NewLogger())
-	if err := w.initPosition(); err != nil {
-		t.Fatal(err)
-	}
-
-	freed := inode(path)
-	text += "edited\n"
-	testutil.WriteFile(t, path+".tmp", text)
-	if err := errors.Join(os.Rename(path+".tmp", path), w.checkFile()); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, ok := w.readTo(freed); ok {
-		t.Error("the inode an editor's save freed is taken for an archive")
-	}
-
-	archive := path + ".1"
-	if err := os.Rename(path, archive); err != nil {
-		t.Fatal(err)
-	}
-	testutil.WriteFile(t, path, "")
-	if err := w.checkFile(); err != nil {
-		t.Fatal(err)
-	}
-	if position, _, ok := w.readTo(inode(archive)); !ok || position != int64(len(text)) {
-		t.Errorf("held: the renamed file read to %d, %v; want %d, true", position, ok, len(text))
-	}
-	if _, _, ok := w.readTo(inode(path)); ok {
-		t.Error("held: the replacement is answered for before it is judged")
-	}
-	if err := w.checkFile(); err != nil {
-		t.Fatal(err)
-	}
-	if position, _, ok := w.readTo(inode(archive)); !ok || position != int64(len(text)) {
-		t.Errorf("judged: the renamed file read to %d, %v; want %d, true", position, ok, len(text))
-	}
-}
-
 // A rotation shifts archives along their names (app.log to app.log.1, that to
 // app.log.2): each watcher finds the file the one before it read and goes on
 // from where that one got, so nothing is replayed and what it left is read
-// once. An inode reused, claimed by a watcher of a deleted file, is not it.
+// once, before what is newer.
 func TestShiftedArchiveResumesWhereItWasRead(t *testing.T) {
 	for name, order := range map[string][]int{"the archive's watcher first": {1, 0}, "the file's watcher first": {0, 1}} {
 		t.Run(name, func(t *testing.T) {
@@ -606,12 +574,11 @@ func TestShiftedArchiveResumesWhereItWasRead(t *testing.T) {
 			source.dir.Store(dirOf(t, paths[0]).Load())
 			watchers := make([]*fileWatcher, 2)
 			for i := range watchers {
-				w := newFileWatcher(&source.dir, paths[i], true, false, each(func(e core.LogEntry) { got = append(got, e.Message) }), log.NewLogger())
-				w.others = source.othersOf(w)
-				if err := w.initPosition(); err != nil {
+				watchers[i] = follower(source, paths[i], &got)
+				watchers[i].position = -1
+				if err := watchers[i].initPosition(); err != nil {
 					t.Fatal(err)
 				}
-				source.watchers[paths[i]], watchers[i] = w, w
 			}
 
 			appendFile(t, paths[0], "unread\n")
@@ -621,26 +588,21 @@ func TestShiftedArchiveResumesWhereItWasRead(t *testing.T) {
 				}
 			}
 			testutil.WriteFile(t, paths[0], "fresh\n")
-			info, err := os.Stat(paths[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			source.watchers["deleted"] = &fileWatcher{inode: inodeOf(info), position: 3, tail: []byte("ab\n")}
-			source.watchers["deleted too"] = &fileWatcher{prevInode: watchers[0].inode, prevPosition: 3, prevTail: []byte("ab\n")}
 			// the file a name left is read on a check more, while it may grow
-			for range 3 {
+			for range 4 {
 				for _, i := range order {
-					if err := watchers[i].checkFile(); err != nil {
+					if err := watchers[i].checkFile(); err != nil && !errors.Is(err, errBusy) {
 						t.Fatal(err)
 					}
 				}
 			}
-			want := []string{"Log rotation detected (#1): the file starts anew", "fresh", "unread"}
-			if slices.Sort(got); !slices.Equal(got, want) {
+			want := []string{"unread", "Log rotation detected (#1): the file starts anew", "fresh"}
+			if !slices.Equal(got, want) {
 				t.Errorf("read %q, want %q", got, want)
 			}
-			if position, ok := source.readPosition(paths[2]); !ok || position != int64(len(lines(14, 0, 20))) {
-				t.Errorf("app.log.2 read to %d, %v; want %d, true", position, ok, len(lines(14, 0, 20)))
+			last := follower(source, paths[2], &got)
+			if err := last.initPosition(); err != nil || last.position != int64(len(lines(14, 0, 20))) {
+				t.Errorf("app.log.2 read to %d, %v; want %d", last.position, err, len(lines(14, 0, 20)))
 			}
 		})
 	}
@@ -882,6 +844,14 @@ func TestAScanStopsOnlyTheWatchersOfFilesItNoLongerLists(t *testing.T) {
 		t.Fatal(err)
 	}
 	source.checkTargets()
+	following := func() int {
+		source.mu.RLock()
+		defer source.mu.RUnlock()
+		return len(source.watchers)
+	}
+	for deadline := time.Now().Add(5 * time.Second); following() > 4 && time.Now().Before(deadline); { // each ends once its file is read
+		time.Sleep(time.Millisecond)
+	}
 	source.mu.RLock()
 	defer source.mu.RUnlock()
 	for name, kept := range map[string]bool{"m.log": true, "z.log": true, "a.log": true, "q.log": true, "gone.log": false, "dir.log": false} {
@@ -921,5 +891,369 @@ func TestPollWakesOnlyAWatcherWhoseFileChanged(t *testing.T) {
 	appendFile(t, path, "second\n")
 	if !woken() {
 		t.Fatal("not woken for a file that grew")
+	}
+}
+
+// reader stands for the pipeline behind a source with a position_file: it takes
+// the entries and settles their receipts when told to
+type reader struct {
+	t       *testing.T
+	src     *FileSource
+	queue   *core.Queue[core.LogEntry]
+	pending []core.LogEntry // taken and not settled
+	got     []string        // delivered: settled so
+}
+
+func newReader(t *testing.T, manager *session.Manager, options map[string]any) *reader {
+	t.Helper()
+	created, err := NewFileSourcePlugin("file", options, log.NewLogger(), session.NewProxy(manager, "file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &reader{t: t, src: created.(*FileSource)}
+	r.queue = r.src.Subscribe()
+	if err := r.src.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// take takes what is queued
+func (r *reader) take() { r.pending, _ = r.queue.Take(r.pending, 0) }
+
+// deliver settles the first n entries taken as delivered
+func (r *reader) deliver(n int) {
+	for _, e := range r.pending[:min(n, len(r.pending))] {
+		if e.Receipt != nil { // else it says that a file starts anew
+			r.got = append(r.got, e.Message)
+			e.Receipt.Settle(1, true)
+		}
+	}
+	r.pending = r.pending[min(n, len(r.pending)):]
+}
+
+// stop stops the source as a pipeline does: what it has not delivered is lost.
+// Killed, it saves nothing more: the file is as it was, unlocked.
+func (r *reader) stop(killed bool) {
+	r.src.Stop()
+	if killed {
+		r.src.places.file.Close()
+		return
+	}
+	r.take()
+	for _, e := range r.pending {
+		e.Receipt.Settle(1, false)
+	}
+	r.src.Keep()
+}
+
+// want waits for the entries to come, settles them as delivered, and says where
+// they are not those wanted, each file's, by its letter, in their order
+func (r *reader) want(messages ...string) {
+	r.t.Helper()
+	r.got = r.got[:0]
+	for deadline := time.Now().Add(5 * time.Second); len(r.got) < len(messages) && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		r.take()
+		r.deliver(len(r.pending))
+	}
+	slices.SortStableFunc(r.got, func(a, b string) int { return cmp.Compare(a[0], b[0]) })
+	if !slices.Equal(r.got, messages) {
+		r.t.Fatalf("delivered %q, want %q", r.got, messages)
+	}
+}
+
+// With a position_file from is for the files of the first start alone. The next
+// goes on where each was delivered to, whatever wrote or replaced it meanwhile,
+// and reads a file it did not have from its start; so does one with another
+// pattern a file it had, and finds the others as a first start does. The places
+// are not written while nothing moves, and their own file is not followed.
+func TestAKeptPlaceIsGoneOnFrom(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "places")
+	at := func(name string) string { return filepath.Join(dir, name) }
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	options := map[string]any{"directory": dir, "pattern": "*", "raw": true, "position_file": state, "check_interval_ms": int64(10)}
+	testutil.WriteFile(t, at("a"), "a1\n")
+	r := newReader(t, manager, options)
+	for data := []byte(nil); !bytes.Contains(data, []byte(`"offset":3`)); time.Sleep(time.Millisecond) {
+		data, _ = os.ReadFile(state) // the place it starts from
+	}
+	appendFile(t, at("a"), "a2\n")
+	r.want("a2")
+	time.Sleep(250 * time.Millisecond) // saved
+	before, _ := os.Stat(state)
+	time.Sleep(250 * time.Millisecond)
+	if now, _ := os.Stat(state); !now.ModTime().Equal(before.ModTime()) || now.Mode().Perm() != 0o600 {
+		t.Fatalf("the places were written while nothing moved, or are %v", now.Mode())
+	}
+	r.stop(false)
+
+	appendFile(t, at("a"), "a3\n")
+	testutil.WriteFile(t, at("b"), "b1\n")
+	r = newReader(t, manager, options)
+	r.want("a3", "b1")
+	r.stop(false)
+
+	// Another file under the name, longer than the place, and no file under the other
+	os.Remove(at("a"))
+	testutil.WriteFile(t, at("a"), "x1\nx2\nx3\nx4\n")
+	os.Remove(at("b"))
+	r = newReader(t, manager, options)
+	r.want("x1", "x2", "x3", "x4")
+	r.stop(false)
+
+	options["pattern"] = "?"
+	appendFile(t, at("a"), "x5\n")
+	testutil.WriteFile(t, at("c"), "c1\n")
+	r = newReader(t, manager, options)
+	r.want("x5")
+	time.Sleep(150 * time.Millisecond)
+	appendFile(t, at("c"), "c2\n")
+	r.want("c2")
+	r.stop(false)
+}
+
+// Where the file that a place is in was deleted, or compressed, while lw was down,
+// what came after it is read all the same, by its archives' names and times, and
+// nothing that is none of them
+func TestWhatCameAfterAFileThatIsGoneIsRead(t *testing.T) {
+	for _, archive := range []func(n int) string{
+		func(n int) string { return fmt.Sprint("a.log.", n) },
+		func(n int) string { return fmt.Sprintf("a_26122%d_120000.log", 9-n) },
+	} {
+		dir := t.TempDir()
+		at := func(name string) string { return filepath.Join(dir, name) }
+		manager := session.NewManager(time.Hour)
+		t.Cleanup(manager.Stop)
+		options := map[string]any{"directory": dir, "pattern": "a.log", "raw": true, "position_file": filepath.Join(t.TempDir(), "places"), "from": "start"}
+		testutil.WriteFile(t, at("a.log"), "a1\n")
+		r := newReader(t, manager, options)
+		r.want("a1")
+		r.stop(false)
+		appendFile(t, at("a.log"), "lost\n")
+		start := time.Now()
+		for n, name := range []string{archive(3), archive(2), archive(1), archive(3) + ".gz", "a-1.log", "ab.log", "a.log"} {
+			text := fmt.Sprintf("a%d\n", n+1)
+			if n > 2 && name != "a.log" {
+				text = "none of them\n"
+			}
+			os.Remove(at(name))
+			testutil.WriteFile(t, at(name), text)
+			os.Chtimes(at(name), time.Time{}, start.Add(time.Duration(n)*time.Second))
+		}
+		os.Remove(at(archive(3))) // compressed
+		r = newReader(t, manager, options)
+		r.want("a2", "a3", "a7")
+		r.stop(false)
+	}
+}
+
+// The file of places is one source's at a time, and one that holds something else
+// is left as it is
+func TestThePlacesAreOneSourcesAlone(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(t.TempDir(), "places")
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	options := map[string]any{"directory": dir, "position_file": state}
+	r := newReader(t, manager, options)
+	start := func() error {
+		created, err := NewFileSourcePlugin("other", options, log.NewLogger(), session.NewProxy(manager, "other"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer created.Stop()
+		return created.Start()
+	}
+	if err := start(); err == nil || !strings.Contains(err.Error(), "another source, keeps its places there") {
+		t.Fatalf("a second source on the same places: %v", err)
+	}
+	r.stop(false)
+	testutil.WriteFile(t, state, "a line of some log\n")
+	if err := start(); err == nil || !strings.Contains(err.Error(), "holds no places of a file source") {
+		t.Fatalf("a file of something else: %v", err)
+	}
+	if data, _ := os.ReadFile(state); string(data) != "a line of some log\n" {
+		t.Fatalf("it holds %q now", data)
+	}
+	testutil.WriteFile(t, state, strings.Repeat("\x00", 5000))
+	if err := start(); err != nil {
+		t.Fatalf("one that a power cut left empty: %v", err)
+	}
+}
+
+// A start loses no place it found, however slow its first scan: a save during it
+// leaves on disk those of the names it has not come to yet
+func TestAStartLeavesEveryPlaceOnDisk(t *testing.T) {
+	const files = 300
+	dir, state := t.TempDir(), filepath.Join(t.TempDir(), "places")
+	for i := range files {
+		testutil.WriteFile(t, filepath.Join(dir, fmt.Sprintf("f%03d", i)), "x\n")
+	}
+	manager := session.NewManager(time.Hour)
+	t.Cleanup(manager.Stop)
+	options := map[string]any{"directory": dir, "position_file": state}
+	followed := func(r *reader) int64 { return r.src.GetStats().Details["active_watchers"].(int64) }
+	r := newReader(t, manager, options)
+	for followed(r) < files {
+		time.Sleep(time.Millisecond)
+	}
+	r.stop(false)
+	r = newReader(t, manager, options)
+	for followed(r) < files {
+		r.src.save()
+	}
+	r.stop(true)
+	if data, _ := os.ReadFile(state); bytes.Count(data, []byte(`"offset":2`)) != files {
+		t.Fatalf("%d of %d places are left", bytes.Count(data, []byte(`"offset":2`)), files)
+	}
+}
+
+// The names of a file's archives are told by one of them, whatever makes them:
+// by it another is known, and which of two a count makes the newer
+func TestArchivesAreToldByOneOfThem(t *testing.T) {
+	for _, c := range []struct {
+		archive     string
+		counted     bool
+		like, other []string
+	}{
+		{"app.log.1", true, []string{"app.log.2", "app.log.10"}, []string{"app.log", "app.log.1.gz", "app.log.bak", "app.log.20261226"}},
+		{"app.1.log", true, []string{"app.2.log"}, []string{"app.log", "app.x1.log", "app1.2.logs"}},
+		{"app.log-20261226", false, []string{"app.log-20261227", "app.log-20261227.1"}, []string{"app.log-1", "app.log-20261227.gz"}},
+		{"app_261226_120000_000000001.log", false, []string{"app_261227_000000_999999999.log", "app_261227_000000_999999999_2.log"}, []string{"app_err_261227_000000_1.log", "app_2.log"}},
+		{"app-2026-12-26T12-00-00.000.log", false, []string{"app-2026-12-27T01-02-03.004.log"}, []string{"app-debug.log"}},
+		{"app.log.old", false, nil, []string{"app.log.old", "app.log.older"}},
+	} {
+		like, counted := archivesLike("app.log", c.archive)
+		if counted != c.counted || (like == nil) != (c.like == nil) {
+			t.Errorf("%s: %v, counted %v", c.archive, like, counted)
+			continue
+		}
+		for _, name := range append(c.like, c.other...) {
+			if want := slices.Contains(c.like, name); like != nil && like.MatchString(name) != want {
+				t.Errorf("%s by %s: %v, want %v (%v)", name, c.archive, !want, want, like)
+			}
+		}
+	}
+}
+
+var seeds = flag.Uint64("seeds", 16, "seeds TestEveryLineIsDeliveredInOrder runs")
+
+// A source with a position_file sends every line until it is delivered, across
+// stops, kills, stalls and any number of rotations between: what a run lost, or
+// had not saved, comes again, and passing over the lines seen leaves all of them
+// in their order. A run repeats none of its own, and one after a clean stop only
+// what was not delivered, by whole batches.
+func TestEveryLineIsDeliveredInOrder(t *testing.T) {
+	for seed := range *seeds {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(seed, 1))
+			dir, state := t.TempDir(), filepath.Join(t.TempDir(), "app.places")
+			path := filepath.Join(dir, "app.log")
+			pattern := []string{"app.log", "app*"}[seed%2]
+			numbered := seed/2%2 == 0 // archives shift along .1, .2, ..., else each has a stamp
+			copies := seed/4%2 == 0   // copytruncate
+			manager := session.NewManager(time.Hour)
+			t.Cleanup(manager.Stop)
+			options := map[string]any{"directory": dir, "pattern": pattern, "raw": true, "position_file": state, "check_interval_ms": int64(10)}
+			testutil.WriteFile(t, path, "before the first start\n")
+			written, archives := 0, 0
+			write := func(n int) {
+				var b strings.Builder
+				for range n {
+					written++
+					fmt.Fprintf(&b, "line %06d %s\n", written, strings.Repeat("x", rng.IntN(40)))
+				}
+				f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				f.WriteString(b.String())
+			}
+			rotate := func() {
+				archives++
+				to := fmt.Sprintf("%s_261226_%06d.log", strings.TrimSuffix(path, ".log"), archives)
+				if numbered {
+					to = path + ".1"
+					for i := archives; i >= 1; i-- {
+						os.Rename(fmt.Sprintf("%s.%d", path, i), fmt.Sprintf("%s.%d", path, i+1))
+					}
+				}
+				if copies { // at times slowly: half of the copy, the rest, then the cut
+					data, _ := os.ReadFile(path)
+					pause := time.Duration(max(0, rng.IntN(80)-40)) * time.Millisecond
+					testutil.WriteFile(t, to, string(data[:len(data)/2]))
+					time.Sleep(pause)
+					appendFile(t, to, string(data[len(data)/2:]))
+					time.Sleep(pause)
+					os.Truncate(path, 0)
+				} else {
+					os.Rename(path, to)
+				}
+				time.Sleep(5 * time.Millisecond) // past a file time's step
+			}
+			r := newReader(t, manager, options)
+			for r.src.GetStats().Details["active_watchers"].(int64) == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			type run struct {
+				got    []string
+				killed bool // at its end
+			}
+			var runs []run
+			for range 60 {
+				switch k := rng.IntN(20); {
+				case k < 9:
+					write(1 + rng.IntN(50))
+				case k < 12:
+					rotate()
+					write(1 + rng.IntN(5))
+				case k < 18:
+					r.take()
+					r.deliver(rng.IntN(1 + 2*len(r.pending)))
+				default:
+					r.stop(k == 19)
+					runs = append(runs, run{r.got, k == 19})
+					for range rng.IntN(4) {
+						write(rng.IntN(30))
+						rotate()
+						write(1 + rng.IntN(5))
+					}
+					r = newReader(t, manager, options)
+				}
+				time.Sleep(time.Duration(rng.IntN(30)) * time.Millisecond)
+			}
+			last := fmt.Sprintf("line %06d ", written)
+			for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+				r.take()
+				r.deliver(len(r.pending))
+				if slices.ContainsFunc(r.got, func(line string) bool { return strings.HasPrefix(line, last) }) {
+					break
+				}
+			}
+			r.stop(false)
+			next, back := 1, 1 // the line that must come next at most, and at least
+			for i, run := range append(runs, run{got: r.got}) {
+				for j, line := range run.got {
+					var n int
+					if _, err := fmt.Sscanf(line, "line %d ", &n); err != nil {
+						t.Fatalf("pattern %s, numbered %v, copies %v: delivered %q", pattern, numbered, copies, line)
+					}
+					if n > next || n < back {
+						t.Fatalf("pattern %s, numbered %v, copies %v: line %d of %d came as number %d of run %d, for one from %d to %d", pattern, numbered, copies, n, written, j, i, back, next)
+					}
+					next, back = max(next, n+1), n+1 // a run repeats nothing of its own
+				}
+				if back = max(1, back-core.BatchEntries); run.killed {
+					back = 1 // what was delivered since the last save too
+				}
+			}
+			if next <= written {
+				t.Fatalf("pattern %s, numbered %v, copies %v: line %d of %d never came", pattern, numbered, copies, next, written)
+			}
+		})
 	}
 }

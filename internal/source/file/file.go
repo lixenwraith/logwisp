@@ -1,10 +1,12 @@
 package file
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -67,7 +69,17 @@ type FileSource struct {
 	// Application
 	subscribers []*core.Queue[core.LogEntry]
 	watchers    map[string]*fileWatcher
+	readers     readers // the files by what they are, each read by one watcher
 	logger      *log.Logger
+
+	// The places on disk, with position_file set: nil keeps them in memory. A
+	// name's trail outlives its watcher, until all of it is delivered.
+	places *places
+	trails map[string]*trail // by path, as watchers
+	found  []kept            // the places of the run before, until the first scan
+	begun  bool              // files found from now on are new: read from their start
+	saves  sync.Mutex        // one save at a time, of the scans' and the poll's
+	saving string            // the last save's error, "" for none; under saves
 
 	// Runtime
 	mu     sync.RWMutex
@@ -99,8 +111,16 @@ func NewFileSourcePlugin(
 		config:     opts,
 		match:      regexp.MustCompile(globToRegex(opts.Pattern)),
 		watchers:   make(map[string]*fileWatcher),
+		trails:     make(map[string]*trail),
 		ownSkipped: make(map[string]bool),
 		logger:     logger,
+	}
+	if opts.PositionFile != "" {
+		if dir, name := filepath.Split(opts.PositionFile); name == "" {
+			return nil, fmt.Errorf("position_file %s names no file", opts.PositionFile)
+		} else if err := config.CheckLogDir(filepath.Clean(dir), name); err != nil {
+			return nil, fmt.Errorf("position_file: %w", err)
+		}
 	}
 	for _, f := range []*os.File{os.Stdout, os.Stderr} {
 		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
@@ -124,7 +144,8 @@ func NewFileSourcePlugin(
 		"directory", opts.Directory,
 		"pattern", opts.Pattern,
 		"raw", opts.Raw,
-		"from", opts.From)
+		"from", opts.From,
+		"position_file", opts.PositionFile)
 
 	return fs, nil
 }
@@ -149,6 +170,9 @@ func (fs *FileSource) Subscribe() *core.Queue[core.LogEntry] {
 
 // Start begins the file monitoring loop
 func (fs *FileSource) Start() error {
+	if err := fs.openPlaces(); err != nil {
+		return err
+	}
 	fs.ctx, fs.cancel = context.WithCancel(context.Background())
 	fs.startTime = time.Now()
 	fs.wg.Add(2)
@@ -161,6 +185,102 @@ func (fs *FileSource) Start() error {
 		"pattern", fs.config.Pattern,
 		"check_interval_ms", fs.config.CheckIntervalMS)
 	return nil
+}
+
+// openPlaces reads the places the run before kept, where they are kept: not at
+// construction, as the service that keeps them may run until this one starts
+func (fs *FileSource) openPlaces() (err error) {
+	if fs.config.PositionFile == "" {
+		return nil
+	}
+	fs.places, fs.found, fs.begun, err = openPlaces(fs.config.PositionFile, started{fs.config.Directory, fs.config.Pattern})
+	if err != nil {
+		return fmt.Errorf("position_file: %w", err)
+	}
+	// Followed as well, it would grow by a line for each it had read
+	if info, err := fs.places.file.Stat(); err == nil {
+		fs.own = append(fs.own, info)
+	}
+	return nil
+}
+
+// Keep saves the places once the sinks have stopped, and closes their file for
+// the source that starts next
+func (fs *FileSource) Keep() {
+	if fs.places == nil {
+		return
+	}
+	fs.save()
+	fs.noteSave(errors.Join(fs.places.file.Sync(), fs.places.file.Close()))
+}
+
+// save writes the places that moved, and drops those of names gone and all read.
+// What fails is left to the next save.
+func (fs *FileSource) save() {
+	if fs.places == nil {
+		return
+	}
+	fs.saves.Lock()
+	defer fs.saves.Unlock()
+	fs.mu.RLock()
+	trails := maps.Clone(fs.trails)
+	gone := map[string]bool{}
+	for path := range trails {
+		if fs.watchers[path] == nil {
+			gone[path] = true
+		}
+	}
+	fs.mu.RUnlock()
+
+	now := make(map[*trail]place, len(trails))
+	for path, t := range trails {
+		if at, all := t.now(); !gone[path] || !all {
+			now[t] = at
+		}
+	}
+	fs.noteSave(fs.write(trails, now))
+}
+
+// write brings the places on disk to those of the trails now, with no lock held
+// that a slow disk would hold too. A loose file's is there before the trail it
+// is from moves on, and until its new name's is: a kill between two writes
+// leaves one of them.
+func (fs *FileSource) write(trails map[string]*trail, now map[*trail]place) error {
+	for f, at := range fs.readers.adrift(now) {
+		if err := fs.places.keep(&f.disk, at); err != nil {
+			return err
+		}
+	}
+	for path, t := range trails {
+		if at, on := now[t]; on {
+			if err := fs.places.keep(&t.disk, at); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fs.places.drop(&t.disk); err != nil {
+			return err
+		}
+		fs.mu.Lock()
+		if fs.watchers[path] == nil && fs.trails[path] == t {
+			delete(fs.trails, path)
+		}
+		fs.mu.Unlock()
+	}
+	for _, f := range fs.readers.settled() {
+		if err := fs.places.drop(&f.disk); err != nil {
+			return err
+		}
+	}
+	return fs.places.begin()
+}
+
+// noteSave logs a save's failure as it starts or changes. The places stay those
+// of the last good one, so a start would send again what came since.
+func (fs *FileSource) noteSave(err error) {
+	if changed(&fs.saving, err) && err != nil {
+		fs.logger.Warn("msg", "Cannot keep the places read to", "component", "file_source", "instance_id", fs.id, "position_file", fs.config.PositionFile, "error", err)
+	}
 }
 
 // Stop gracefully shuts down the file source and all file watchers
@@ -176,9 +296,6 @@ func (fs *FileSource) Stop() {
 	fs.proxy.RemoveSession(fs.session.ID)
 
 	fs.mu.Lock()
-	for _, w := range fs.watchers {
-		w.stop()
-	}
 	for _, q := range fs.subscribers {
 		q.Close()
 	}
@@ -280,6 +397,7 @@ func (fs *FileSource) pollLoop() {
 		}
 		clear(watchers)
 		watchers = watchers[:0]
+		fs.save()
 	}
 }
 
@@ -291,9 +409,14 @@ func (fs *FileSource) checkTargets() {
 		return
 	}
 
+	created := fs.resume()
 	waiting := 0
 	for _, file := range files {
-		if !fs.ensureWatcher(file) {
+		w, room := fs.ensureWatcher(file)
+		if w != nil {
+			created = append(created, w)
+		}
+		if !room {
 			waiting++
 		}
 	}
@@ -303,6 +426,18 @@ func (fs *FileSource) checkTargets() {
 				"component", "file_source", "instance_id", fs.id, "directory", fs.config.Directory, "waiting", waiting,
 				"hint", "narrow pattern, or split the directory between sources")
 		}
+	}
+	if fs.places != nil && !fs.begun {
+		// Where the first files are read from is on disk before a line of them
+		// is sent, and then that the source has begun: what it finds later is new
+		fs.saves.Lock()
+		fs.places.mark = &started{fs.config.Directory, fs.config.Pattern}
+		fs.saves.Unlock()
+		fs.save()
+	}
+	fs.begun = true
+	for _, w := range created {
+		fs.run(w)
 	}
 
 	fs.cleanupWatchers(files)
@@ -334,87 +469,166 @@ func changed(last *string, err error) bool {
 	return text != was
 }
 
-// ensureWatcher creates and starts a new file watcher if one doesn't exist for
-// the given path, unless it is lw's own output, and reports false only for a
-// path left waiting past maxFollowed
-func (fs *FileSource) ensureWatcher(path string) bool {
+// resume makes the watchers that go on from the places the run before kept: in
+// the file each is in, whatever its name by now
+func (fs *FileSource) resume() []*fileWatcher {
+	if fs.found == nil {
+		return nil
+	}
+	files := listed(fs.dir.Load(), "")
+	for _, k := range fs.found {
+		fs.readers.restore(k, fs.match.MatchString(holding(files, k.place)))
+	}
+	// The shorter name first: where a rotation gave its file another name that is
+	// followed too, it reads on in it, and then what came after
+	slices.SortStableFunc(fs.found, func(a, b kept) int { return cmp.Compare(len(a.Name), len(b.Name)) })
+	var created []*fileWatcher
+	for _, k := range fs.found {
+		if k.Name == "" {
+			continue
+		}
+		path := filepath.Join(fs.config.Directory, k.Name)
+		t := &trail{at: k.place, run: new(core.Run), disk: k}
+		if !fs.match.MatchString(k.Name) { // the pattern is another now
+			fs.mu.Lock()
+			fs.trails[path] = t // without a watcher: the next save drops the place
+			fs.mu.Unlock()
+			continue
+		}
+		w := fs.newWatcher(path)
+		w.trail = t
+		for range listings {
+			if w.resume(k.place, holding(files, k.place)) {
+				break
+			}
+			files = listed(fs.dir.Load(), "") // a rotation moved the names along
+		}
+		fs.mu.Lock()
+		fs.trails[path], fs.watchers[path] = t, w
+		fs.mu.Unlock()
+		created = append(created, w)
+	}
+	fs.found = nil
+	return created
+}
+
+// holding is the name of the file a place is in, its own if that still is one
+func holding(files map[string]os.FileInfo, p place) string {
+	if info := files[p.Name]; info != nil && inodeOf(info) == p.Inode {
+		return p.Name
+	}
+	for name, info := range files {
+		if inodeOf(info) == p.Inode {
+			return name
+		}
+	}
+	return ""
+}
+
+// newWatcher makes the watcher of a path: from the file's start, where the
+// source keeps its places and has begun, as the file is new to it
+func (fs *FileSource) newWatcher(path string) *fileWatcher {
+	w := newFileWatcher(&fs.dir, path, fs.config.Raw, fs.config.From == "start" || fs.places != nil && fs.begun, fs.publish, fs.logger)
+	w.readers, w.awaited, w.follows = &fs.readers, fs.awaited, fs.match
+	return w
+}
+
+// ensureWatcher makes a watcher for the given path if there is none, unless it
+// is lw's own output, for run to start; false reports only a path left waiting
+// past maxFollowed
+func (fs *FileSource) ensureWatcher(path string) (created *fileWatcher, room bool) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	if _, exists := fs.watchers[path]; exists || fs.isOwn(path) {
-		return true
+	if w, exists := fs.watchers[path]; exists {
+		w.unlisted.Store(false)
+		return nil, true
+	}
+	if fs.isOwn(path) {
+		return nil, true
 	}
 	if len(fs.watchers) >= maxFollowed {
-		return false
+		return nil, false
 	}
 
-	w := newFileWatcher(&fs.dir, path, fs.config.Raw, fs.config.From == "start", fs.publish, fs.logger)
-	w.others = fs.othersOf(w)
-	// A rotation renames the file out from under its watcher, so the same inode
-	// reappears here under the archive name. Resume where it was left: from the
-	// start would re-emit every record the file has already delivered.
-	if position, ok := fs.readPosition(path); ok {
-		w.position = position
+	w := fs.newWatcher(path)
+	if fs.places != nil {
+		if w.trail = fs.trails[path]; w.trail == nil {
+			w.trail = &trail{run: new(core.Run)}
+			fs.trails[path] = w.trail
+		}
+	}
+	if w.early = !fs.begun; w.early && fs.places != nil {
+		w.note(w.initPosition()) // for the places on disk before the first line
 	}
 	fs.watchers[path] = w
 
 	fs.logger.Debug("msg", "Created file watcher",
 		"component", "file_source",
 		"path", path)
+	return w, true
+}
 
+// run has the watcher follow its name until Stop, or until no scan lists it
+func (fs *FileSource) run(w *fileWatcher) {
 	fs.wg.Add(1)
 	go func() {
 		defer fs.wg.Done()
-		if err := w.watch(fs.ctx); err != nil {
+		if err := w.watch(fs.ctx); err != nil { // stopped: the name is still followed, for its place
 			fs.logger.Debug("msg", "Watcher cancelled",
 				"component", "file_source",
-				"path", path)
+				"path", w.directory)
+			return
 		}
-
-		fs.removeWatcher(path, w)
+		fs.removeWatcher(w.directory, w)
 	}()
-	return true
 }
 
-// readPosition reports how far a running watcher has read the file now at path.
-// Callers hold fs.mu.
-func (fs *FileSource) readPosition(path string) (int64, bool) {
-	file, err := openFollowed(fs.dir.Load(), filepath.Base(path))
-	if err != nil {
-		return 0, false
+// awaited looks at a file no watcher has read, under a name that rotations may
+// give the files of another watcher's, and says to wait while that one may read
+// it: its name holds another file by now than the one read last, so this one may
+// have stood there meanwhile, or this one is a copy of its file, as copytruncate
+// makes before it empties that. of is the one whose lines the file holds then.
+func (fs *FileSource) awaited(w *fileWatcher, file *os.File, info os.FileInfo) (wait bool, of *fileWatcher) {
+	type origin struct {
+		watcher *fileWatcher
+		at      place
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return 0, false
-	}
-	return fs.readFile(file, info, nil)
-}
-
-// readFile reports how far a running watcher other than but read the file, by
-// its inode, if it still holds what that one read last before there: an inode
-// can be reused, and more than one watcher can claim it. Callers hold fs.mu.
-func (fs *FileSource) readFile(file *os.File, info os.FileInfo, but *fileWatcher) (int64, bool) {
-	for _, w := range fs.watchers {
-		if w == but {
+	var origins []origin
+	fs.mu.RLock()
+	for _, o := range fs.watchers {
+		if rest, ok := strings.CutPrefix(w.name, o.stem()); !ok || o == w || len(w.name) <= len(o.name) || !strings.ContainsRune("-_.", rune(rest[0])) {
 			continue
 		}
-		if position, ok := w.resumeAt(file, info); ok {
-			return position, true
+		o.mu.Lock()
+		if o.inode != 0 { // else it has read nothing yet
+			origins = append(origins, origin{o, place{Inode: o.inode, Offset: o.position, Tail: o.tail}})
+		}
+		o.mu.Unlock()
+	}
+	fs.mu.RUnlock()
+
+	size := info.Size()
+	end, err := lastLines(file, size)
+	if err != nil || size == 0 && len(origins) > 0 { // a copy begins empty
+		return true, nil
+	}
+	for _, o := range origins {
+		now, named, err := w.open(o.watcher.name)
+		same := err == nil && inodeOf(named) == o.at.Inode
+		copied := same && leads(now, size, named.Size(), end)
+		// After that one: a file emptied between the two is seen to be
+		replaced := !same || !leads(now, o.at.Offset, named.Size(), o.at.Tail)
+		if err == nil {
+			now.Close()
+		}
+		if copied || replaced && o.at.in(file, size) {
+			return true, o.watcher
+		} else if replaced {
+			return true, nil
 		}
 	}
-	return 0, false
-}
-
-// othersOf asks the source's other watchers, from w's goroutine, how far they
-// read a file: w holds no lock of its own then, so the order is fs.mu, then a
-// watcher's mu, as everywhere.
-func (fs *FileSource) othersOf(w *fileWatcher) func(*os.File, os.FileInfo) (int64, bool) {
-	return func(file *os.File, info os.FileInfo) (int64, bool) {
-		fs.mu.RLock()
-		defer fs.mu.RUnlock()
-		return fs.readFile(file, info, w)
-	}
+	return false, nil
 }
 
 // removeWatcher removes only the watcher that finished. A deleted file can be
@@ -428,18 +642,18 @@ func (fs *FileSource) removeWatcher(path string, watcher *fileWatcher) {
 	fs.mu.Unlock()
 }
 
-// cleanupWatchers stops and removes the watchers of files the scan no longer
-// lists, sorted: gone, or no longer a file. The listing answers without a stat
-// per file under the lock that every entry published waits on.
+// cleanupWatchers stops the watchers of files the scan no longer lists, sorted:
+// gone, or no longer a file. Each ends once what it holds is read. The listing
+// answers without a stat per file under the lock that every entry published
+// waits on.
 func (fs *FileSource) cleanupWatchers(files []string) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
 
 	for path, w := range fs.watchers {
-		if _, listed := slices.BinarySearch(files, path); !listed {
+		if _, listed := slices.BinarySearch(files, path); !listed && !w.unlisted.Load() {
 			w.stop()
-			delete(fs.watchers, path)
-			fs.logger.Debug("msg", "Cleaned up watcher for non-existent file",
+			fs.logger.Debug("msg", "Stopping watcher for non-existent file",
 				"component", "file_source",
 				"path", path)
 		}
@@ -457,10 +671,16 @@ func (fs *FileSource) publish(entries []core.LogEntry) {
 	fs.totalEntries.Add(uint64(len(entries)))
 	fs.lastEntryTime.Store(entries[len(entries)-1].Time)
 
+	receipt := entries[0].Receipt
+	receipt.Add(len(entries) * (len(subscribers) - 1))
 	for _, q := range subscribers {
-		if !q.Put(fs.ctx.Done(), entries...) {
+		if q.Put(fs.ctx.Done(), entries...) {
+			continue
+		}
+		if receipt == nil {
 			fs.droppedEntries.Add(uint64(len(entries)))
 		}
+		receipt.Settle(len(entries), false) // the next start sends them
 	}
 }
 
