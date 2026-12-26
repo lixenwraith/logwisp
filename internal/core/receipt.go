@@ -58,6 +58,14 @@ func (r *Receipt) Settle(n int, delivered bool) {
 	}
 }
 
+// Gate answers for n of r's entries on their way to one sink: of r's run, and
+// waited for as long. Whoever made it hears what became of them, and settles r.
+func (r *Receipt) Gate(n int, done func(delivered bool)) *Receipt {
+	g := NewReceipt(r.run, n, done)
+	g.Until = r.Until
+	return g
+}
+
 // GiveUp is the source's: it waits no longer, and will send the batch again
 func (r *Receipt) GiveUp() { r.run.broken.Store(true) }
 

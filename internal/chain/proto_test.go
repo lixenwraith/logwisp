@@ -49,12 +49,15 @@ func TestNodeLabelPastTheBoundOrWithAControlByteIsRefused(t *testing.T) {
 		"edge\x1b]0;title\x07":              false,
 		"edge\u0085":                        false, // C1 next line
 	} {
-		line, err := EncodeHello(Hello{Node: label})
+		line, err := EncodeHello(Hello{LogWisp: StreamVersion, Node: label})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := DecodeHello(line); (err == nil) != ok {
+		if _, err := DecodeHello(line, StreamVersion); (err == nil) != ok {
 			t.Errorf("label %q: %v", label, err)
+		}
+		if _, err := DecodeHello(line, ProtocolVersion); err == nil {
+			t.Errorf("label %q: a stream's hello read as a login's", label)
 		}
 	}
 }

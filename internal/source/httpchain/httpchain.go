@@ -2,14 +2,12 @@ package httpchain
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -42,12 +40,7 @@ const (
 	// maxSessions bounds the session cache as netacl bounds a table's clients:
 	// a session is some 600 bytes for 30 idle minutes, an address is free
 	maxSessions = 65536
-	// bodiesInFlight is how many bodies of max_body_bytes may be read at once,
-	// in bytes read whatever their number: each is held whole until published
-	bodiesInFlight = 64
 )
-
-var errBusy = errors.New("ingest bodies in flight are over their bound")
 
 // HTTPChainSource accepts NDJSON batches from upstream http_chain sinks
 type HTTPChainSource struct {
@@ -56,10 +49,9 @@ type HTTPChainSource struct {
 	config  *config.HTTPChainSourceOptions
 	network string
 
-	subscribers []*core.Queue[core.LogEntry]
-	server      *http.Server
-	logger      *log.Logger
-	refusals    *netacl.Reporter
+	server   *http.Server
+	logger   *log.Logger
+	refusals *netacl.Reporter
 
 	// TLS
 	tlsConfig *tls.Config
@@ -74,24 +66,11 @@ type HTTPChainSource struct {
 	swept      time.Time         // when they last were
 	sessionsMu sync.Mutex
 
-	mu      sync.RWMutex
-	stopped bool // under mu: set before the subscriber queues close
-	// publishing makes a batch's check for room and its publishing one step,
-	// so batches checked at once cannot each take the room the other counted
-	publishing sync.Mutex
-
-	inFlight atomic.Int64 // bytes of the bodies read and not answered yet
-	budget   int64        // what inFlight may reach
-
-	asks bool // batches are answered once the sinks that can say have them, see Ask
+	recv *source.Receiver // the batches' way into the pipeline
 
 	startTime        time.Time
-	totalEntries     atomic.Uint64
-	droppedEntries   atomic.Uint64
-	parseErrors      atomic.Uint64
 	totalRequests    atomic.Uint64
 	rejectedRequests atomic.Uint64
-	lastEntryTime    core.AtomicTime
 }
 
 func NewHTTPChainSourcePlugin(
@@ -133,10 +112,10 @@ func NewHTTPChainSourcePlugin(
 		tlsConfig: tlsCfg,
 		auth:      authPolicy,
 		acl:       aclPolicy,
-		budget:    math.MaxInt64,
-	}
-	if opts.MaxBodyBytes <= math.MaxInt64/bodiesInFlight {
-		s.budget = bodiesInFlight * opts.MaxBodyBytes
+		recv: &source.Receiver{
+			ConfirmTimeout: time.Duration(opts.ConfirmTimeoutMS) * time.Millisecond,
+			MaxBody:        opts.MaxBodyBytes,
+		},
 	}
 
 	logger.Info("msg", "HTTP chain source initialized",
@@ -168,16 +147,17 @@ func (s *HTTPChainSource) Capabilities() []core.Capability {
 }
 
 func (s *HTTPChainSource) Subscribe() *core.Queue[core.LogEntry] {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	q := core.NewQueue[core.LogEntry](int(s.config.BufferSize))
-	s.subscribers = append(s.subscribers, q)
-	return q
+	return s.recv.Subscribe(int(s.config.BufferSize))
 }
 
-// Ask has a batch answered 204 only once the sinks that can say have written or
-// delivered it, where confirm is set; else once the pipeline's queue took it
-func (s *HTTPChainSource) Ask() { s.asks = s.config.Confirm }
+// Ask has a batch answered once the sink it waits for has it
+func (s *HTTPChainSource) Ask() { s.recv.Ask() }
+
+// Confirms is the sink whose answer a batch waits for, "" for the pipeline's
+// one, and whether the source confirms at all
+func (s *HTTPChainSource) Confirms() (sink string, confirms bool) {
+	return s.config.ConfirmSink, s.config.Confirm
+}
 
 // Start binds the listener and serves the ingest endpoint
 func (s *HTTPChainSource) Start() error {
@@ -248,12 +228,7 @@ func (s *HTTPChainSource) Stop() {
 	s.sessions = make(map[string]string)
 	s.sessionsMu.Unlock()
 
-	s.mu.Lock()
-	s.stopped = true
-	for _, q := range s.subscribers {
-		q.Close()
-	}
-	s.mu.Unlock()
+	s.recv.Stop()
 
 	s.logger.Info("msg", "HTTP chain source stopped",
 		"component", "http_chain_source",
@@ -261,12 +236,11 @@ func (s *HTTPChainSource) Stop() {
 }
 
 func (s *HTTPChainSource) GetStats() source.SourceStats {
-	lastEntry := s.lastEntryTime.Load()
-
 	s.sessionsMu.Lock()
 	cachedSessions := len(s.sessions)
 	s.sessionsMu.Unlock()
 
+	entries, dropped, parseErrors := s.recv.Counts()
 	details := map[string]any{
 		"host":              s.config.Host,
 		"port":              s.config.Port,
@@ -274,7 +248,7 @@ func (s *HTTPChainSource) GetStats() source.SourceStats {
 		"tls":               s.tlsConfig != nil,
 		"total_requests":    s.totalRequests.Load(),
 		"rejected_requests": s.rejectedRequests.Load(),
-		"parse_errors":      s.parseErrors.Load(),
+		"parse_errors":      parseErrors,
 		"cached_sessions":   cachedSessions,
 		"trust_node":        s.config.TrustNode,
 	}
@@ -284,10 +258,10 @@ func (s *HTTPChainSource) GetStats() source.SourceStats {
 	return source.SourceStats{
 		ID:             s.id,
 		Type:           "http_chain",
-		TotalEntries:   s.totalEntries.Load(),
-		DroppedEntries: s.droppedEntries.Load(),
+		TotalEntries:   entries,
+		DroppedEntries: dropped,
 		StartTime:      s.startTime,
-		LastEntryTime:  lastEntry,
+		LastEntryTime:  s.recv.Last(),
 		Details:        details,
 	}
 }
@@ -343,27 +317,22 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	// The batch is held as its body, which max_body_bytes bounds, and decoded
 	// as it is published: held decoded, a body of short lines took 100 times
-	// its size in entries. The bodies held until they are answered are bounded
+	// its size in entries. The bodies held until they are queued are bounded
 	// together, by the bytes read, so that a sender declaring much and sending
 	// little holds none of the bound; past it the batch gets 503.
-	held := &heldBody{r: http.MaxBytesReader(w, r.Body, s.config.MaxBodyBytes), s: s}
-	defer held.release()
+	held := s.recv.Body(http.MaxBytesReader(w, r.Body, s.config.MaxBodyBytes))
+	defer held.Release()
 	body, err := io.ReadAll(held)
-	if errors.Is(err, errBusy) {
+	if errors.Is(err, source.ErrBusy) {
 		s.rejectedRequests.Add(1)
-		s.refusals.Refused("Batch refused: "+errBusy.Error(), func() []any {
-			return []any{"remote_addr", r.RemoteAddr, "bound_bytes", s.budget}
+		s.refusals.Refused("Batch refused: "+source.ErrBusy.Error(), func() []any {
+			return []any{"remote_addr", r.RemoteAddr, "bound_bytes", source.BodiesInFlight * s.config.MaxBodyBytes}
 		})
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
-	if err == nil {
-		for line := range bytes.Lines(body) {
-			if len(bytes.TrimSuffix(line, []byte{'\n'})) >= core.MaxLogEntryBytes {
-				err = bufio.ErrTooLong
-				break
-			}
-		}
+	if err == nil && source.TooLong(body) {
+		err = bufio.ErrTooLong
 	}
 	if err != nil {
 		// Transfer error: reject batch without partial ingestion, sender retries
@@ -381,26 +350,16 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
-	if s.asks {
+	ctx, cancel := s.recv.Deadline(r.Context())
+	defer cancel()
+	if _, waits := ctx.Deadline(); waits {
 		// The body is whole: its deadline would end the request while the sinks write
 		http.NewResponseController(w).SetReadDeadline(time.Time{})
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(s.config.ConfirmTimeoutMS)*time.Millisecond)
-		defer cancel()
 	}
-	accepted, receipt, answer, refusal := s.ingest(ctx, body, connNode, trustEntryNode)
-	held.release() // the entries are copies: a batch waiting for its answer holds none of the bound
-	if refusal == "" && receipt != nil {
-		select {
-		case delivered := <-answer:
-			if !delivered {
-				refusal = "a sink could not write it"
-			}
-		case <-ctx.Done(): // the sink sends it again, so what is not written yet need not be
-			receipt.GiveUp()
-			refusal = "the sinks did not write it in time"
-		}
+	accepted, pending, refusal := s.recv.Queue(ctx, body, connNode, trustEntryNode)
+	held.Release() // the entries are copies: a batch waiting for its answer holds none of the bound
+	if refusal == "" {
+		refusal = pending.Wait(ctx)
 	}
 	if refusal != "" {
 		s.rejectedRequests.Add(1)
@@ -412,87 +371,6 @@ func (s *HTTPChainSource) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set(chain.HeaderAccepted, strconv.Itoa(accepted))
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// ingest publishes a batch's entries, or says why it gets a 503, which the sink
-// answers by sending it again. Where the source confirms they carry a receipt,
-// whose answer comes once all are written or one is lost. Only a batch larger
-// than the queue waits for room, until ctx ends, and under no lock.
-func (s *HTTPChainSource) ingest(ctx context.Context, body []byte, connNode string, trustEntryNode bool) (accepted int, receipt *core.Receipt, answer <-chan bool, refusal string) {
-	// A handler can outlive Stop's bound: past it the queues are closed
-	s.mu.RLock()
-	stopped, subscribers := s.stopped, s.subscribers
-	s.mu.RUnlock()
-	if stopped {
-		return 0, nil, nil, "the source is stopping"
-	}
-	lines := bytes.Count(body, []byte{'\n'})
-	if len(body) > 0 && body[len(body)-1] != '\n' {
-		lines++
-	}
-	// A batch the pipeline cannot take whole is refused, so the edge holds it.
-	// One larger than the queue is taken as it fits: as room comes where its
-	// sender hears what became of it, else as much as there is
-	waits := s.asks && !fits(subscribers, lines)
-	if !waits {
-		s.publishing.Lock()
-		defer s.publishing.Unlock()
-		if !room(subscribers, lines) {
-			return 0, nil, nil, "the pipeline is full"
-		}
-	}
-	if s.asks {
-		done := make(chan bool, 1)
-		answer = done
-		// One is this function's, so that no answer comes before all are published
-		receipt = core.NewReceipt(new(core.Run), 1, func(delivered bool) { done <- delivered })
-		receipt.Until, _ = ctx.Deadline()
-		defer receipt.Settle(1, true)
-	}
-	var entry core.LogEntry
-	entries := make([]core.LogEntry, 0, min(lines, core.BatchEntries))
-	for line := range bytes.Lines(body) {
-		line = bytes.TrimSuffix(bytes.TrimSuffix(line, []byte{'\n'}), []byte{'\r'})
-		if len(line) == 0 {
-			continue
-		}
-		if err := chain.DecodeEntry(&entry, line, connNode, trustEntryNode); err != nil {
-			// Content error within a clean transfer: skip line, keep batch
-			s.parseErrors.Add(1)
-			continue
-		}
-		accepted++
-		entry.Receipt = receipt
-		if entries = append(entries, entry); len(entries) == core.BatchEntries {
-			s.publish(ctx, subscribers, entries, receipt, waits)
-			entries = entries[:0]
-		}
-	}
-	s.publish(ctx, subscribers, entries, receipt, waits)
-	return accepted, receipt, answer, ""
-}
-
-// heldBody reads a batch's body, counting what it reads against the source's
-// bound on bodies in flight until release
-type heldBody struct {
-	r io.Reader
-	s *HTTPChainSource
-	n int64
-}
-
-func (b *heldBody) Read(p []byte) (int, error) {
-	n, err := b.r.Read(p)
-	b.n += int64(n)
-	if b.s.inFlight.Add(int64(n)) > b.s.budget {
-		return n, errBusy
-	}
-	return n, err
-}
-
-// release frees the body's share of the bound, once
-func (b *heldBody) release() {
-	b.s.inFlight.Add(-b.n)
-	b.n = 0
 }
 
 // handleAuth runs one step of a SCRAM login and logs its outcome
@@ -557,55 +435,4 @@ func (s *HTTPChainSource) sessionFor(remoteHost, node, peer string, cs *tls.Conn
 	sess := s.proxy.CreateSession(remoteHost, meta)
 	s.sessions[key] = sess.ID
 	return sess.ID
-}
-
-// room reports whether every queue takes n entries more, or could never hold
-// them; the source's publishing is locked
-func room(subscribers []*core.Queue[core.LogEntry], n int) bool {
-	for _, q := range subscribers {
-		if free := q.Limit() - q.Len(); free < n && n <= q.Limit() {
-			return false
-		}
-	}
-	return true
-}
-
-// fits reports whether every queue could hold n entries at once
-func fits(subscribers []*core.Queue[core.LogEntry], n int) bool {
-	for _, q := range subscribers {
-		if n > q.Limit() {
-			return false
-		}
-	}
-	return true
-}
-
-// publish queues entries for all subscribers. What finds no room is dropped
-// and counted, or, with a receipt, lost; waits has it wait for room until ctx
-// ends first.
-func (s *HTTPChainSource) publish(ctx context.Context, subscribers []*core.Queue[core.LogEntry], entries []core.LogEntry, receipt *core.Receipt, waits bool) {
-	if len(entries) == 0 {
-		return
-	}
-	s.totalEntries.Add(uint64(len(entries)))
-	s.lastEntryTime.Store(entries[len(entries)-1].Time)
-
-	receipt.Add(len(entries) * len(subscribers))
-	for _, q := range subscribers {
-		taken := false
-		switch {
-		case receipt.Lost():
-		case waits:
-			taken = q.Put(ctx.Done(), entries...)
-		default:
-			taken = q.Offer(entries...)
-		}
-		switch {
-		case taken:
-		case receipt != nil:
-			receipt.Settle(len(entries), false)
-		default:
-			s.droppedEntries.Add(uint64(len(entries)))
-		}
-	}
 }

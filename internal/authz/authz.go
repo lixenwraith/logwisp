@@ -224,7 +224,12 @@ func (p *Policy) Admit(conn net.Conn, cs *tls.ConnectionState, wantHello bool, t
 	if err != nil {
 		return nil, fmt.Errorf("read hello: %w", err)
 	}
-	if a.Hello, err = chain.DecodeHello(line); err != nil {
+	// A chain dialer's hello declares the stream's version, a login alone the protocol's
+	version := chain.ProtocolVersion
+	if wantHello {
+		version = chain.StreamVersion
+	}
+	if a.Hello, err = chain.DecodeHello(line, version); err != nil {
 		if scram {
 			p.rejected.Add(1)
 			writeStep(conn, authStep{Error: "malformed hello"})
@@ -295,22 +300,23 @@ func Refuse(w http.ResponseWriter, status int) {
 	http.Error(w, strings.ToLower(http.StatusText(status)), status)
 }
 
-// Greet opens a dialer's connection: it writes the hello and, under scram,
-// runs the whole exchange under ExchangeTimeout, cut short by ctx. The
+// Greet opens a dialer's connection: it writes the hello, of the stream's
+// version for a chain link and the protocol's for a login alone, and under
+// scram runs the whole exchange under ExchangeTimeout, cut short by ctx. The
 // returned reader holds whatever the server sent after the exchange.
-func (p *Policy) Greet(ctx context.Context, conn net.Conn, node string) (*bufio.Reader, error) {
+func (p *Policy) Greet(ctx context.Context, conn net.Conn, node string, version int) (*bufio.Reader, error) {
 	r := bufio.NewReaderSize(conn, maxAuthLine)
 	conn.SetDeadline(time.Now().Add(ExchangeTimeout))
 	defer context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })()
 	if p == nil || p.dialer == nil {
-		line, err := chain.EncodeHello(chain.Hello{Node: node})
+		line, err := chain.EncodeHello(chain.Hello{LogWisp: version, Node: node})
 		if err == nil {
 			_, err = conn.Write(line)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("hello: %w", err)
 		}
-	} else if err := p.dialer.exchangeTCP(conn, r, node); err != nil {
+	} else if err := p.dialer.exchangeTCP(conn, r, node, version); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

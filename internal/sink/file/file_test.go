@@ -161,34 +161,54 @@ func TestAnEntryIsDeliveredOnceTheFileHasIt(t *testing.T) {
 
 // A sink that waits has each entry in the file before the next, asked after or
 // not: one the disk refuses is held, not handed to the writer to drop, and
-// written once there is room
+// written once there is room. The pipeline waits at its full queue meanwhile,
+// for wait_timeout_ms: then the queue drops, until the disk takes a write.
 func TestASinkThatWaitsHoldsWhatTheDiskRefuses(t *testing.T) {
 	dir := t.TempDir()
-	fs := newSink(t, dir, map[string]any{"on_full": "wait", "min_disk_free_mb": int64(1) << 40})
+	fs := newSink(t, dir, map[string]any{"on_full": "wait", "wait_timeout_ms": int64(400), "buffer_size": int64(1), "min_disk_free_mb": int64(1) << 40})
 	if !slices.Contains(fs.Capabilities(), core.CapBackpressure) {
 		t.Fatal("a sink that waits does not have the pipeline wait")
 	}
-	for _, name := range []string{"a", "b", "c"} {
-		fs.Input().Put(nil, core.TransportEvent{Payload: []byte(name + "\n")})
-	}
+	event := func(name string) core.TransportEvent { return core.TransportEvent{Payload: []byte(name + "\n")} }
+	fs.Input().Put(nil, event("a"))
 	if err := fs.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	defer fs.Stop()
-	time.Sleep(2 * retryInterval)
+	for fs.Input().Len() > 0 { // the sink holds a, refused
+		time.Sleep(time.Millisecond)
+	}
+	fs.Input().Put(nil, event("b"))
+	start := time.Now()
+	if fs.Input().PutBy(nil, start.Add(100*time.Millisecond), event("c")) || time.Since(start) < 100*time.Millisecond {
+		t.Fatalf("a full queue of a sink that waits: back after %v, not waited for", time.Since(start))
+	}
+	time.Sleep(400*time.Millisecond + 2*retryInterval)
+	start = time.Now()
+	if fs.Input().Put(nil, event("c")) || time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("a disk that refused past wait_timeout_ms: the pipeline still waited %v", time.Since(start))
+	}
 	if data, _ := os.ReadFile(filepath.Join(dir, "out.log")); len(data) > 0 || fs.writer.Dropped() != 0 {
 		t.Fatalf("a disk without room: the file holds %q, %d records dropped", data, fs.writer.Dropped())
 	}
 	if err := fs.writer.ApplyConfigString("min_disk_free_kb=0"); err != nil {
 		t.Fatal(err)
 	}
-	var data []byte
-	for deadline := time.Now().Add(5 * time.Second); string(data) != "a\nb\nc\n" && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		data, _ = os.ReadFile(filepath.Join(dir, "out.log"))
+	holds := func(want string) {
+		t.Helper()
+		var data []byte
+		for deadline := time.Now().Add(5 * time.Second); string(data) != want && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			data, _ = os.ReadFile(filepath.Join(dir, "out.log"))
+		}
+		if string(data) != want {
+			t.Fatalf("once there is room the file holds %q, want %q", data, want)
+		}
 	}
-	if string(data) != "a\nb\nc\n" {
-		t.Fatalf("once there is room the file holds %q", data)
+	holds("a\nb\n")
+	if !fs.Input().Put(nil, event("d")) {
+		t.Fatal("a disk that writes again: the sink is not waited for")
 	}
+	holds("a\nb\nd\n")
 }
 
 // The sink is built, and starts, only where config.LogDir finds the directory

@@ -1,10 +1,11 @@
-// Package chain is the protocol between logwisp nodes: the hello a dialer
-// opens with (ProtocolVersion, node, SCRAM), the NDJSON entries after it, the
-// headers and /auth path of its HTTP mapping, and the reconnect backoff the
-// chain sinks share.
+// Package chain is the protocol between logwisp nodes: batches of NDJSON
+// entries, each answered, as HTTP requests (headers, the /auth path) or as
+// frames on a stream a hello opens (version, node, SCRAM), and the reconnect
+// backoff the chain sinks share.
 package chain
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,13 +17,18 @@ import (
 	"github.com/lixenwraith/logwisp/internal/core"
 )
 
-// ProtocolVersion is declared in the hello preamble
-const ProtocolVersion = 1
+// ProtocolVersion is the entry encoding's, which the HTTP mapping and a login
+// declare. StreamVersion is the stream mapping's, which a chain dialer's hello
+// declares: 2 sends batches as frames, each answered, where 1 sent lines.
+const (
+	ProtocolVersion = 1
+	StreamVersion   = 2
+)
 
 // Hello is the first NDJSON line a dialer sends after connect. Fields are
 // optional so older peers ignore what they do not know; a field a peer must
-// understand needs a ProtocolVersion bump. Scram opens an authentication
-// exchange (authz owns its content), so chain need not know the auth library.
+// understand needs a version bump. Scram opens an authentication exchange
+// (authz owns its content), so chain need not know the auth library.
 type Hello struct {
 	LogWisp int             `json:"logwisp"`
 	Node    string          `json:"node,omitempty"`
@@ -39,9 +45,9 @@ const (
 	AuthPath          = "/auth"
 )
 
-// EncodeHello serializes a newline-terminated hello preamble
+// EncodeHello serializes a newline-terminated hello preamble, which declares
+// its version
 func EncodeHello(h Hello) ([]byte, error) {
-	h.LogWisp = ProtocolVersion
 	b, err := json.Marshal(h)
 	if err != nil {
 		return nil, err
@@ -109,19 +115,53 @@ func CheckNode(node string) error {
 	return nil
 }
 
-// DecodeHello parses and validates a hello preamble line
-func DecodeHello(line []byte) (Hello, error) {
+// DecodeHello parses and validates a hello preamble line of a version
+func DecodeHello(line []byte, version int) (Hello, error) {
 	var h Hello
 	if err := json.Unmarshal(line, &h); err != nil {
 		return h, fmt.Errorf("malformed hello: %w", err)
 	}
-	if h.LogWisp != ProtocolVersion {
-		return h, fmt.Errorf("unsupported protocol version: %d", h.LogWisp)
+	if h.LogWisp != version {
+		return h, fmt.Errorf("unsupported protocol version: %d, want %d", h.LogWisp, version)
 	}
 	if err := CheckNode(h.Node); err != nil {
 		return h, fmt.Errorf("hello: %w", err)
 	}
 	return h, nil
+}
+
+// Frame heads a batch on a stream: one line, then so many bytes of entry lines
+type Frame struct {
+	Bytes int64 `json:"bytes"`
+}
+
+// Answer is a stream source's to a frame, one line: an HTTP status's meaning,
+// how many entries it took, and why not. One without a status refuses the link.
+type Answer struct {
+	Status   int    `json:"status,omitempty"`
+	Accepted int    `json:"accepted,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// MaxControlLine bounds a hello, a frame's head and an answer: r holds as much
+const MaxControlLine = 4096
+
+// AppendLine appends v as one JSON line: a frame's head or an answer
+func AppendLine(dst []byte, v any) []byte {
+	line, _ := json.Marshal(v) // of ints and a string: it cannot fail
+	return append(append(dst, line...), '\n')
+}
+
+// ReadLine reads one JSON line of at most MaxControlLine bytes into v
+func ReadLine(r *bufio.Reader, v any) error {
+	line, err := r.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return fmt.Errorf("line exceeds %d bytes", MaxControlLine)
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(line, v)
 }
 
 // DecodeEntry parses a canonical LogEntry line into entry, which its caller
@@ -160,6 +200,18 @@ func EntryFromEvent(event core.TransportEvent, node, fallbackSource string) (cor
 		entry.Node = node
 	}
 	return entry, synthesized
+}
+
+// Outcome reads a source's status as a sink takes it: 2xx has the batch, 408,
+// 429 and 5xx may take it at a later try, any other refuses it for good
+func Outcome(status int, text string) (transient bool, err error) {
+	switch {
+	case status >= 200 && status < 300:
+		return false, nil
+	case status == 408, status == 429, status >= 500:
+		return true, fmt.Errorf("status %d %s", status, text)
+	}
+	return false, fmt.Errorf("status %d %s", status, text)
 }
 
 // BackoffDelay computes exponential backoff with ±20% jitter

@@ -129,9 +129,9 @@ func validatePipelines(pipelines []PipelineConfig, writers map[string]string) er
 					}
 					writers[key] = cmp.Or(writers[key], path)
 				case *HTTPChainSourceOptions:
-					if o.Confirm && len(p.PluginSinks) > 1 {
-						at(path+".config.confirm", errors.New("a source that confirms needs a pipeline of one sink: a batch one of several lost is sent again to them all; forward from a second pipeline, whose file source follows what this one wrote"))
-					}
+					confirm(at, path, p.PluginSinks, o.Confirm, o.ConfirmSink)
+				case *TCPChainSourceOptions:
+					confirm(at, path, p.PluginSinks, o.Confirm, o.ConfirmSink)
 				}
 			}
 		}
@@ -143,6 +143,30 @@ func validatePipelines(pipelines []PipelineConfig, writers map[string]string) er
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// confirm checks which sink a source that confirms waits for: the one it names,
+// or the pipeline's only one, and one that can say what became of a batch
+func confirm(at func(string, error), path string, sinks []PluginSinkConfig, on bool, name string) {
+	i := slices.IndexFunc(sinks, func(s PluginSinkConfig) bool { return s.ID == name })
+	switch {
+	case !on && name != "":
+		at(path+".config.confirm_sink", errors.New("names the sink a source that confirms waits for; set confirm"))
+		return
+	case !on:
+		return
+	case name == "" && len(sinks) == 1:
+		i = 0
+	case name == "":
+		at(path+".config.confirm", errors.New("the pipeline has several sinks: name in confirm_sink the one whose answer a batch waits for; the others get the batch once that one has it"))
+		return
+	case i < 0:
+		at(path+".config.confirm_sink", fmt.Errorf("no sink %q in this pipeline", name))
+		return
+	}
+	if plugin, ok := LookupPlugin("sink", sinks[i].Type); ok && plugin.Side != Dialer && sinks[i].Type != "file" {
+		at(path+".config.confirm", fmt.Errorf("sink %q, a %s sink, cannot say what became of a batch; a file or chain sink can", sinks[i].ID, sinks[i].Type))
+	}
 }
 
 // checkFlow settles copies of a pipeline's flow stages, which keep the keys

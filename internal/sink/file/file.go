@@ -50,7 +50,9 @@ type FileSink struct {
 	logger       *log.Logger // application logger
 	batch        []byte      // the payloads of one record, reused
 	waits        bool        // on_full = "wait": every entry is in the file before the next
-	refused      time.Time   // when the disk last refused a write; the loop's
+	refused      time.Time   // when the disk last refused a write; the loop's, as the next two
+	since        time.Time   // when it began to, zero while it writes
+	letGo        bool        // it refused for wait_timeout_ms: the pipeline goes on, the queue drops
 
 	// Runtime
 	done      chan struct{}
@@ -315,11 +317,15 @@ func (fs *FileSink) deliver(events []core.TransportEvent) []core.TransportEvent 
 				fs.lastProcessed.Store(time.Now())
 				core.Settle(events[:n], true)
 				events = events[n:]
+				fs.written()
 				continue
 			}
-			fs.refused = time.Now()
+			if fs.refused = time.Now(); fs.since.IsZero() {
+				fs.since = fs.refused
+			}
 			fs.diagnose(err.Error())
 		}
+		fs.unwritten()
 		held := events[:0]
 		for _, event := range events[:n] {
 			if r := event.Entry.Receipt; r.Urgent() {
@@ -338,6 +344,33 @@ func (fs *FileSink) deliver(events []core.TransportEvent) []core.TransportEvent 
 		}
 	}
 	return nil
+}
+
+// unwritten lets the pipeline go on, where the sink holds it, once the disk
+// refused for wait_timeout_ms: the queue then drops as any other, so a disk
+// costs the pipeline that long and no longer
+func (fs *FileSink) unwritten() {
+	limit := time.Duration(fs.config.WaitTimeoutMS) * time.Millisecond
+	if !fs.waits || fs.letGo || limit == 0 || fs.since.IsZero() || time.Since(fs.since) < limit {
+		return
+	}
+	fs.letGo = true
+	fs.input.Hold(false)
+	fs.logger.Warn("msg", "File sink writes nothing: its pipeline goes on without it, and its full queue drops",
+		"component", "file_sink",
+		"instance_id", fs.id,
+		"waited", limit)
+}
+
+// written has the pipeline wait again for a sink that let it go
+func (fs *FileSink) written() {
+	if fs.since = (time.Time{}); fs.letGo {
+		fs.letGo = false
+		fs.input.Hold(true)
+		fs.logger.Info("msg", "File sink writes again: its pipeline waits for it",
+			"component", "file_sink",
+			"instance_id", fs.id)
+	}
 }
 
 // hand hands the writer the events' payloads, a batch a record, so a burst

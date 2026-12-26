@@ -775,7 +775,7 @@ func (d *scramDialer) client() *auth.ScramClient {
 
 // exchangeTCP runs the dialer side on conn; nothing is trusted until the
 // server's final signature proves it holds this user's verifier.
-func (d *scramDialer) exchangeTCP(conn net.Conn, r *bufio.Reader, node string) (err error) {
+func (d *scramDialer) exchangeTCP(conn net.Conn, r *bufio.Reader, node string, version int) (err error) {
 	defer func() { d.record(err) }()
 	tc, ok := conn.(*tls.Conn)
 	if !ok {
@@ -790,7 +790,7 @@ func (d *scramDialer) exchangeTCP(conn net.Conn, r *bufio.Reader, node string) (
 	if err != nil {
 		return err
 	}
-	line, err := chain.EncodeHello(chain.Hello{Node: node, Scram: scram})
+	line, err := chain.EncodeHello(chain.Hello{LogWisp: version, Node: node, Scram: scram})
 	if err != nil {
 		return err
 	}

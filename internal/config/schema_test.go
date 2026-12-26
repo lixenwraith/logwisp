@@ -148,9 +148,13 @@ func TestValidateConfigNamesThePath(t *testing.T) {
 		"pipelines[0].flow.heartbeat.interval_ms: must be at least 100, got 10": func(c *Config) {
 			c.Pipelines[0].Flow.Heartbeat = &HeartbeatConfig{IntervalMS: 10}
 		},
-		// sent again to several sinks, a batch repeats in those that had it for as long as one has not
-		"pipelines[0].plugin_sources[in].config.confirm: a source that confirms needs a pipeline of one sink: a batch one of several lost is sent again to them all; forward from a second pipeline, whose file source follows what this one wrote": func(c *Config) {
+		// one sink answers for a batch: which, the load is told, and that it can
+		"pipelines[0].plugin_sources[in].config.confirm: the pipeline has several sinks: name in confirm_sink the one whose answer a batch waits for; the others get the batch once that one has it": func(c *Config) {
 			c.Pipelines[0].PluginSources[0] = PluginSourceConfig{ID: "in", Type: "http_chain", Config: map[string]any{"port": int64(2), "confirm": true}}
+			c.Pipelines[0].PluginSinks = append(c.Pipelines[0].PluginSinks, PluginSinkConfig{ID: "more", Type: "null"})
+		},
+		`pipelines[0].plugin_sources[in].config.confirm: sink "out", a http sink, cannot say what became of a batch; a file or chain sink can`: func(c *Config) {
+			c.Pipelines[0].PluginSources[0] = PluginSourceConfig{ID: "in", Type: "tcp_chain", Config: map[string]any{"port": int64(2), "confirm": true, "confirm_sink": "out"}}
 			c.Pipelines[0].PluginSinks = append(c.Pipelines[0].PluginSinks, PluginSinkConfig{ID: "more", Type: "null"})
 		},
 		// the writer deletes whole files, the one it writes too once it passed the total alone

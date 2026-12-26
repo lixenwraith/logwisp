@@ -1,13 +1,14 @@
 package tcpchain
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
+	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -26,24 +27,31 @@ import (
 	"github.com/lixenwraith/log"
 )
 
+// A frame's body arrives within frameTimeout of its head, and its answer is
+// written within answerTimeout: a peer that stalls holds a link no longer
+const (
+	frameTimeout  = 30 * time.Second
+	answerTimeout = 5 * time.Second
+)
+
 func init() {
 	if err := plugin.RegisterSource("tcp_chain", NewTCPChainSourcePlugin); err != nil {
 		panic(fmt.Sprintf("failed to register tcp_chain source: %v", err))
 	}
 }
 
-// TCPChainSource accepts connections from upstream tcp_chain sinks and ingests NDJSON entries
+// TCPChainSource accepts connections from upstream tcp_chain sinks, and takes
+// the batches each sends as frames, answering every one
 type TCPChainSource struct {
 	id      string
 	proxy   *session.Proxy
 	config  *config.TCPChainSourceOptions
 	network string
 
-	subscribers []*core.Queue[core.LogEntry]
-	listener    net.Listener
-	conns       map[net.Conn]struct{}
-	logger      *log.Logger
-	refusals    *netacl.Reporter
+	listener net.Listener
+	conns    map[net.Conn]struct{}
+	logger   *log.Logger
+	refusals *netacl.Reporter
 
 	// TLS
 	tlsConfig          *tls.Config
@@ -53,18 +61,17 @@ type TCPChainSource struct {
 	auth *authz.Policy
 	acl  *netacl.Policy
 
+	recv *source.Receiver // the batches' way into the pipeline
+
 	mu     sync.RWMutex
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	startTime      time.Time
-	totalEntries   atomic.Uint64
-	droppedEntries atomic.Uint64
-	parseErrors    atomic.Uint64
-	rejectedConns  atomic.Uint64
-	activeConns    atomic.Int64
-	lastEntryTime  core.AtomicTime
+	startTime       time.Time
+	rejectedConns   atomic.Uint64
+	rejectedBatches atomic.Uint64
+	activeConns     atomic.Int64
 }
 
 // NewTCPChainSourcePlugin creates a tcp_chain source through plugin factory
@@ -107,6 +114,10 @@ func NewTCPChainSourcePlugin(
 		tlsConfig: tlsCfg,
 		auth:      authPolicy,
 		acl:       aclPolicy,
+		recv: &source.Receiver{
+			ConfirmTimeout: time.Duration(opts.ConfirmTimeoutMS) * time.Millisecond,
+			MaxBody:        opts.MaxBodyBytes,
+		},
 	}
 
 	logger.Info("msg", "TCP chain source initialized",
@@ -114,6 +125,7 @@ func NewTCPChainSourcePlugin(
 		"instance_id", id,
 		"host", opts.Host,
 		"port", opts.Port,
+		"confirm", opts.Confirm,
 		"tls", tlsCfg != nil,
 		"mtls", tlsCfg != nil && tlsCfg.ClientAuth == tls.RequireAndVerifyClientCert,
 		"auth", authPolicy.Describe(),
@@ -138,11 +150,16 @@ func (s *TCPChainSource) Capabilities() []core.Capability {
 
 // Subscribe returns a queue the source publishes its entries to
 func (s *TCPChainSource) Subscribe() *core.Queue[core.LogEntry] {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	q := core.NewQueue[core.LogEntry](int(s.config.BufferSize))
-	s.subscribers = append(s.subscribers, q)
-	return q
+	return s.recv.Subscribe(int(s.config.BufferSize))
+}
+
+// Ask has a batch answered once the sink it waits for has it
+func (s *TCPChainSource) Ask() { s.recv.Ask() }
+
+// Confirms is the sink whose answer a batch waits for, "" for the pipeline's
+// one, and whether the source confirms at all
+func (s *TCPChainSource) Confirms() (sink string, confirms bool) {
+	return s.config.ConfirmSink, s.config.Confirm
 }
 
 // Start binds the listener and begins accepting connections
@@ -193,12 +210,7 @@ func (s *TCPChainSource) Stop() {
 
 	s.wg.Wait()
 	s.auth.Close()
-
-	s.mu.Lock()
-	for _, q := range s.subscribers {
-		q.Close()
-	}
-	s.mu.Unlock()
+	s.recv.Stop()
 
 	s.logger.Info("msg", "TCP chain source stopped",
 		"component", "tcp_chain_source",
@@ -207,7 +219,7 @@ func (s *TCPChainSource) Stop() {
 
 // GetStats returns the source's statistics
 func (s *TCPChainSource) GetStats() source.SourceStats {
-	lastEntry := s.lastEntryTime.Load()
+	entries, dropped, parseErrors := s.recv.Counts()
 	details := map[string]any{
 		"host":                 s.config.Host,
 		"port":                 s.config.Port,
@@ -215,7 +227,8 @@ func (s *TCPChainSource) GetStats() source.SourceStats {
 		"tls_handshake_errors": s.tlsHandshakeErrors.Load(),
 		"active_connections":   s.activeConns.Load(),
 		"rejected_conns":       s.rejectedConns.Load(),
-		"parse_errors":         s.parseErrors.Load(),
+		"rejected_batches":     s.rejectedBatches.Load(),
+		"parse_errors":         parseErrors,
 		"trust_node":           s.config.TrustNode,
 	}
 	maps.Copy(details, s.auth.Stats())
@@ -224,10 +237,10 @@ func (s *TCPChainSource) GetStats() source.SourceStats {
 	return source.SourceStats{
 		ID:             s.id,
 		Type:           "tcp_chain",
-		TotalEntries:   s.totalEntries.Load(),
-		DroppedEntries: s.droppedEntries.Load(),
+		TotalEntries:   entries,
+		DroppedEntries: dropped,
 		StartTime:      s.startTime,
-		LastEntryTime:  lastEntry,
+		LastEntryTime:  s.recv.Last(),
 		Details:        details,
 	}
 }
@@ -369,37 +382,18 @@ func (s *TCPChainSource) handleConn(conn net.Conn) {
 		"node", connNode,
 		"auth_identity", ident.Name)
 
-	// The deadline, the session's activity and the hand-over go per read, not
-	// per line: a burst costs one of each, a link idles only while nothing
-	// arrives, and the lines of a read are published before the next is awaited
-	var batch []core.LogEntry
-	flush := func() {
-		if len(batch) > 0 {
-			s.publish(batch)
-			clear(batch)
-			batch = batch[:0]
-		}
-	}
-	defer flush()
+	// A frame at a time: its head, its body, the answer. The link idles only
+	// between frames.
 	idle := time.Duration(s.config.ReadTimeoutMS) * time.Millisecond
-	scanner := bufio.NewScanner(readFunc(func(p []byte) (int, error) {
-		flush()
+	var line []byte
+	for {
+		conn.SetReadDeadline(time.Time{})
 		if idle > 0 {
 			conn.SetReadDeadline(time.Now().Add(idle))
 		}
-		n, err := adm.Reader.Read(p)
-		if n > 0 {
-			s.proxy.UpdateActivity(sessID)
-		}
-		return n, err
-	}))
-	// A line past MaxLogEntryBytes ends the link, as the scanner cannot go on
-	// after ErrTooLong. Its buffer grows from 4 KiB only for a longer line.
-	scanner.Buffer(nil, core.MaxLogEntryBytes)
-	var entry core.LogEntry
-	for {
-		if !scanner.Scan() {
-			if err := scanner.Err(); err != nil && !errors.Is(err, net.ErrClosed) {
+		var frame chain.Frame
+		if err := chain.ReadLine(adm.Reader, &frame); err != nil {
+			if !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF) {
 				s.logger.Debug("msg", "Chain read terminated",
 					"component", "tcp_chain_source",
 					"remote_addr", remote,
@@ -407,43 +401,54 @@ func (s *TCPChainSource) handleConn(conn net.Conn) {
 			}
 			return
 		}
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+		s.proxy.UpdateActivity(sessID)
+		answer, more := s.take(conn, adm.Reader, frame, connNode, trustEntryNode, remote)
+		if answer.Status == 0 {
+			return
 		}
-		if err := chain.DecodeEntry(&entry, line, connNode, trustEntryNode); err != nil {
-			s.parseErrors.Add(1)
-			s.logger.Debug("msg", "Dropped malformed chain entry",
-				"component", "tcp_chain_source",
-				"error", err)
-			continue
-		}
-		if batch = append(batch, entry); len(batch) == core.BatchEntries {
-			flush()
+		line = chain.AppendLine(line[:0], answer)
+		conn.SetWriteDeadline(time.Now().Add(answerTimeout))
+		if _, err := conn.Write(line); err != nil || !more {
+			return
 		}
 	}
 }
 
-// readFunc is a Read method from a function
-type readFunc func([]byte) (int, error)
-
-func (f readFunc) Read(p []byte) (int, error) { return f(p) }
-
-// publish waits for every subscriber until Stop: a full pipeline stalls the
-// link, TCP carries the wait back to the sink, which holds its line, and the
-// edge counts what it cannot hold. Stop waits for the links before it closes
-// the subscriptions, so no send outlives them.
-func (s *TCPChainSource) publish(entries []core.LogEntry) {
-	s.mu.RLock()
-	subscribers := s.subscribers
-	s.mu.RUnlock()
-
-	s.totalEntries.Add(uint64(len(entries)))
-	s.lastEntryTime.Store(entries[len(entries)-1].Time)
-
-	for _, q := range subscribers {
-		if !q.Put(s.ctx.Done(), entries...) {
-			s.droppedEntries.Add(uint64(len(entries)))
-		}
+// take reads a frame's body and queues it, and answers as the HTTP mapping's
+// statuses mean; more is false where the link cannot go on, its bytes unread.
+// No status is a link that broke.
+func (s *TCPChainSource) take(conn net.Conn, r io.Reader, frame chain.Frame, connNode string, trustEntryNode bool, remote string) (answer chain.Answer, more bool) {
+	refuse := func(status int, reason string) chain.Answer {
+		s.rejectedBatches.Add(1)
+		s.refusals.Refused("Batch refused: "+reason, func() []any { return []any{"remote_addr", remote} })
+		return chain.Answer{Status: status, Error: reason}
 	}
+	if frame.Bytes < 0 || frame.Bytes > s.config.MaxBodyBytes {
+		return refuse(http.StatusRequestEntityTooLarge, "body too large"), false
+	}
+	// Held as its body until it is queued, and bounded with the others' by the
+	// bytes read, as the HTTP mapping's
+	conn.SetReadDeadline(time.Now().Add(frameTimeout))
+	held := s.recv.Body(io.LimitReader(r, frame.Bytes))
+	defer held.Release()
+	body, err := io.ReadAll(held)
+	switch {
+	case errors.Is(err, source.ErrBusy):
+		return refuse(http.StatusServiceUnavailable, source.ErrBusy.Error()), false
+	case err != nil || int64(len(body)) != frame.Bytes:
+		return chain.Answer{}, false
+	case source.TooLong(body):
+		return refuse(http.StatusBadRequest, "malformed body"), true
+	}
+	ctx, cancel := s.recv.Deadline(s.ctx)
+	defer cancel()
+	accepted, pending, refusal := s.recv.Queue(ctx, body, connNode, trustEntryNode)
+	held.Release() // the entries are copies: a batch waiting for its answer holds none of the bound
+	if refusal == "" {
+		refusal = pending.Wait(ctx)
+	}
+	if refusal != "" {
+		return refuse(http.StatusServiceUnavailable, refusal), true
+	}
+	return chain.Answer{Status: http.StatusNoContent, Accepted: accepted}, true
 }

@@ -2,7 +2,6 @@ package httpchain
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -27,6 +26,25 @@ import (
 	"github.com/lixenwraith/auth"
 	"github.com/lixenwraith/log"
 )
+
+// deliver has the sink send one event, and waits until its source took it or
+// refused it for good
+func deliver(t *testing.T, sink *HTTPChainSink, event core.TransportEvent) {
+	t.Helper()
+	sink.Input().Put(nil, event)
+	if err := sink.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Stop()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if stats := sink.sender.Stats(); stats["batches_sent"] != uint64(0) || stats["dropped_batches"] != uint64(0) {
+			return
+		}
+	}
+	t.Fatal("the batch was neither taken nor refused in time")
+}
+
+func dropped(sink *HTTPChainSink) uint64 { return sink.sender.Stats()["dropped_batches"].(uint64) }
 
 // A redirect is never followed: it would resend the batch wherever the
 // response points, plaintext http included.
@@ -125,12 +143,9 @@ func TestRefusedTokenLogsInAgainAndDeliversOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	sink := created.(*HTTPChainSink)
-	sink.append(core.TransportEvent{Time: time.Now(), Payload: []byte("entry")})
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	sink.flush(ctx)
-	if delivered.Load() != 1 || sink.droppedBatches.Load() != 0 {
-		t.Fatalf("delivered %d, dropped %d", delivered.Load(), sink.droppedBatches.Load())
+	deliver(t, sink, core.TransportEvent{Time: time.Now(), Payload: []byte("entry")})
+	if delivered.Load() != 1 || dropped(sink) != 0 {
+		t.Fatalf("delivered %d, dropped %d", delivered.Load(), dropped(sink))
 	}
 	if logins := listener.Stats()["auth_allowed"]; logins != uint64(2) {
 		t.Fatalf("logins = %v, want 2", logins)
@@ -193,12 +208,9 @@ func TestLinkOverIPv6LoopbackWithTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	sink := created.(*HTTPChainSink)
-	sink.append(core.TransportEvent{Time: time.Now(), Payload: []byte("over IPv6")})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	sink.flush(ctx)
-	if sink.droppedBatches.Load() != 0 {
-		t.Fatalf("batch not delivered: %d request errors", sink.requestErrors.Load())
+	deliver(t, sink, core.TransportEvent{Time: time.Now(), Payload: []byte("over IPv6")})
+	if dropped(sink) != 0 {
+		t.Fatalf("batch not delivered: %v request errors", sink.sender.Stats()["request_errors"])
 	}
 	select {
 	case e := <-testutil.Each(t, entries):
@@ -308,7 +320,7 @@ func TestAnEntryIsDeliveredAtTheAnswer(t *testing.T) {
 	want(bodies, "cut")
 	sink.Stop()
 	want(answers, "cut false")
-	if d, sent := sink.droppedBatches.Load(), len(bodies); d != 1 || sent != 0 {
+	if d, sent := dropped(sink), len(bodies); d != 1 || sent != 0 {
 		t.Fatalf("%d batches dropped, want the one refused; %d more requests than answered for", d, sent)
 	}
 }
