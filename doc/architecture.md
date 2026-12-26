@@ -153,15 +153,15 @@ A batch costs an atomic operation a sink, and one without a receipt nothing.
   it is lost its source sends all from there again, so the pipeline and the sinks
   leave out the rest: delivered, it would come before what was lost.
 - `Urgent` says that a peer waits for the answer. A sink then sends at once, and
-  says lost at a first failure; an entry of a source that can wait it holds and
-  tries again, until a stop.
+  says lost at a first failure. An entry of a source that can wait is held, and
+  tried again until a stop.
 - The `file` source with a `position_file` moves a file's place on disk past a
   batch once it and all before it are delivered, and leaves it before one that is
   lost: the next start sends from there. The `http_chain` source answers its
   request.
-- It asks the `file` source before its first line, and the `http_chain` source
-  where a sink of the pipeline can say (`source.Asker`), and lets a source keep the
-  last of it once the sinks have stopped (`source.Keeper`).
+- The pipeline has an `http_chain` source ask only where one of its sinks can say
+  (`source.Asker`), and has a `file` source keep its last places once the sinks have
+  stopped (`source.Keeper`).
 
 ### Back-pressure and drops
 
@@ -451,7 +451,7 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
   ```
 - `http_chain` trades latency for efficiency: entries wait up to
   `flush_interval_ms` (default 1 s) before a batch is sent.
-- What it costs to say what became of an entry: 500k lines of 100 bytes in batches
+- What it costs to say what became of an entry: 500k lines of 120 bytes in batches
   of 100, median of nine runs (seven with four senders), same machine. *Kept* is
   with a `position_file` and `on_full = "wait"`; lw answers `http_chain` batches
   after the write in any case, so one sender that waits for each answer sends

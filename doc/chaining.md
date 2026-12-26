@@ -185,9 +185,10 @@ promises depends on both ends of a pipeline.
   - The others cannot say: an entry counts as delivered when their queue takes
     it.
 - Sources
-  - `file` with a [`position_file`](sources.md#file): how far each file was
-    delivered is kept on disk. After a stop, a reload or a `kill -9` it goes on
-    from there: no line is lost, and at most what was in flight comes twice.
+  - `file` with a [`position_file`](sources.md#keeping-the-place): how far each
+    file was delivered is kept on disk. After a stop, a reload or a `kill -9` it
+    goes on from there: no line is lost, and at most what was in flight comes
+    twice.
   - `http_chain`: `204` once the sinks that can say have the whole batch, `503`
     when one lost an entry of it, or does not have it within
     `confirm_timeout_ms`; the sender then keeps the batch and sends it again. In
@@ -214,7 +215,7 @@ The link itself:
   after a failed write the next link starts at the first line the socket did not
   take whole. A source whose pipeline is full stops reading the link.
 
-A chain that loses no line is so a `file` source with a `position_file`, an
+So a chain that loses no line is a `file` source with a `position_file`, an
 `http_chain` link, and a pipeline of `file` sinks behind it;
 `test/delivery-test.sh` runs one for a minute, both ends killed in turns.
 
