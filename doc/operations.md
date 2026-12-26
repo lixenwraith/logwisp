@@ -185,17 +185,18 @@ query it with a client certificate or a token from `lw auth token`.
 Each counter, where it is reported, and what a rise means:
 
 - `dropped_entries` (source): downstream cannot keep up with the random
-  source, or an `http_chain` batch held more entries than `buffer_size`; the
+  source, or a chain batch held more entries than `buffer_size`; the
   others hold back while they run: they read slower, and the chain sources
-  stall their sinks, which count the drops at the edge
+  refuse what they have no room for, so their sinks count the drops at the edge
 - `total_dropped` (flow): the rate limit or filters are discarding entries,
   often by intent; `total_filtered` (flow and pipeline) is the filters' share.
   Both go on across a flow swapped in place, while each filter's own counters
   start over
 - `total_dropped_by_sink` (pipeline): a sink's input queue is full, which lw's
   log says too, one WARN a minute with the count; the
-  console, null, http and tcp sinks wait instead, a chain sink with
-  `on_full = "wait"` too, so theirs count only when shutdown cuts the wait.
+  console, null, http and tcp sinks wait instead, a `file` or chain sink with
+  `on_full = "wait"` too, so theirs count only when shutdown cuts the wait, or
+  the sink ends it at its `wait_timeout_ms`.
   Each sink in the pipeline's `sinks` reports its share as `dropped_entries`,
   the status reporter logs it on the sink's line, and `lw --tui` shows it on
   the sink's node
@@ -260,9 +261,10 @@ the filter stage logs several lines per entry evaluated.
   outran its queue; raise `buffer_size`. The file source reads what a file
   gained since its last look, every 100 ms, as one burst, so a `file`,
   `tcp_chain` or `http_chain` sink fed N lines a second from one needs a
-  `buffer_size` of N/10 at least. Where files are the only source, have a chain
-  sink wait (`on_full = "wait"`), or keep their places (`position_file`), which
-  makes any sink wait: no burst outruns either
+  `buffer_size` of N/10 at least. Where files are the only source, have the
+  sink wait (`on_full = "wait"`): no burst outruns that. Files read from
+  their start are such a burst at every start and reload: a `position_file`
+  reads them once
 - `dropped_writes` on a network sink:
   - a client slower than the sustained rate: drops are intended
   - a burst above `client_buffer_size`, lost even to a fast reader: keep
@@ -321,10 +323,13 @@ stdout may stall, give it a `file` sink instead. A stop or reload waits on the
 output 2 s, then drops the sink's queue with a WARN. A closed stdout pipe ends
 lw with `SIGPIPE`.
 
-So does a chain sink with `on_full = "wait"`, and, for a `file` source with a
-`position_file` or an `http_chain` source, any sink that cannot deliver: that is
-what they are for. The log says which: `Chain batch delivery failed` on a chain
-sink, `File sink's writer failed` on a `file` sink.
+So does a `file` or chain sink with `on_full = "wait"` while it cannot deliver:
+that is what the setting is for, and nothing else waits. The log says which:
+`Chain batch delivery failed` on a chain sink, `File sink's writer failed` on a
+`file` sink. It lasts `wait_timeout_ms`, a minute unless set: then the sink
+lets the pipeline go on (WARN `its pipeline goes on without it`), and holds
+what it has and drops what comes, counted, as it does from the start without
+`wait`; its siblings go on. Once it delivers the pipeline waits for it again.
 
 **File source reads nothing**
 
@@ -354,10 +359,11 @@ blocked on an unreachable downstream also holds its full input queue.
 
 **Chain link not delivering**
 
-Check `connected` and `reconnects` on a `tcp_chain` sink, `request_errors` on
-an `http_chain` sink, `rejected_requests` (`http_chain`) and `parse_errors` on
-the source, and remember `http_chain` waits up to `flush_interval_ms`. For TLS
-problems see [Networking](networking.md#troubleshooting).
+Check `request_errors` and `dropped_batches` on the chain sink, `connected` and
+`reconnects` too on a `tcp_chain` one, `rejected_requests` (`http_chain`) or
+`rejected_batches` (`tcp_chain`) and `parse_errors` on the source, and remember
+`http_chain` waits up to `flush_interval_ms`. For TLS problems see
+[Networking](networking.md#troubleshooting).
 
 **Environment variable override has no effect**
 

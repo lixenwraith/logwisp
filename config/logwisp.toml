@@ -201,9 +201,10 @@
 ## over 1 MiB, or one left unterminated for 2 s, is split.
 # raw = false
 # from = "end"                          # end|start: where a newly found file is read from
-## How far each file was delivered, kept in this file: after a stop, a reload or
-## a kill lw goes on from there. from is then for the first start alone. One file
-## a source, in a directory lw may write to.
+## How far each file's lines were delivered, or dropped at a full sink, kept in
+## this file: after a stop, a reload or a kill lw goes on from there. from is
+## then for the first start alone. One file a source, in a directory lw may
+## write to. A sink waits rather than drops only where its on_full says so.
 # position_file = ""                    # Example: "/var/lib/logwisp/app.places"
 
 ## Console source (stdin; one in the whole configuration). lw exits at end of
@@ -226,7 +227,7 @@
 # length = 20                           # Bytes of random text
 # special = false                       # Mix in control and non-ASCII bytes
 
-## TCP chain source (receives NDJSON from upstream tcp_chain sinks)
+## TCP chain source (receives batches from upstream tcp_chain sinks, each answered)
 ## Topology: edge [file source -> tcp_chain sink] -> aggregator [tcp_chain source -> sinks]
 # [[pipelines.plugin_sources]]
 # id = "chain_in"
@@ -235,9 +236,18 @@
 # host = "127.0.0.1"                    # This machine only; "0.0.0.0" every IPv4 interface, "::" every IPv6 one
 # port = 9440                           # Required (example)
 # buffer_size = 1000
+# max_body_bytes = 8388608              # Per-batch cap (8 MiB)
 # max_connections = 0                   # 0 = unlimited
-# read_timeout_ms = 300000              # Idle deadline; 0 = none
+# read_timeout_ms = 300000              # Idle deadline between batches; 0 = none
 # hello_timeout_ms = 10000              # Hello deadline; under scram, the whole login
+## confirm answers a batch once a sink has it: the pipeline's one, or of
+## several the file or chain sink confirm_sink names by its id, the others then
+## getting the batch after it. A batch that sink lost, or took longer over than
+## confirm_timeout_ms, is refused, and its sender sends it again. Off, a batch
+## is answered once it is queued.
+# confirm = false
+# confirm_sink = ""
+# confirm_timeout_ms = 5000
 # trust_node = true                     # false: label entries by remote address
 # [pipelines.plugin_sources.config.tls]
 # enabled = false
@@ -277,7 +287,14 @@
 # buffer_size = 1000
 # max_body_bytes = 8388608              # Per-request cap (8 MiB)
 # read_timeout_ms = 30000
-# confirm_timeout_ms = 5000             # A batch is answered once the file and http_chain sinks have it; past this, 503: its sender sends it again
+## confirm answers a batch once a sink has it: the pipeline's one, or of
+## several the file or chain sink confirm_sink names by its id, the others then
+## getting the batch after it. A batch that sink lost, or took longer over than
+## confirm_timeout_ms, is refused, and its sender sends it again. Off, a batch
+## is answered once it is queued.
+# confirm = false
+# confirm_sink = ""
+# confirm_timeout_ms = 5000
 # trust_node = true                     # false: label entries by remote address
 # [pipelines.plugin_sources.config.tls]
 # enabled = false
@@ -342,6 +359,8 @@
 # min_disk_free_mb = 100                # the sink's oldest files go, then writing pauses; 0 = no floor
 # retention_hours = 168.0               # the sink's files older than this are deleted; 0 keeps them
 # buffer_size = 1000
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits, each entry in the file before the next
+# wait_timeout_ms = 60000               # With wait: once the sink delivered nothing for so long its full queue drops, until it delivers again; 0 = waits without end
 # flush_interval_ms = 100
 
 ## HTTP sink (server-sent events, a JSON status document and a browser viewer)
@@ -430,7 +449,8 @@
 # proxy_from = []
 # max_connections_per_client = 0
 
-## TCP chain sink (forwards to a downstream tcp_chain source)
+## TCP chain sink (forwards to a downstream tcp_chain source: what is queued
+## goes at once as a batch, held and sent again until the source answers)
 ## Do NOT point a chain sink at a chain source in the SAME pipeline: entries
 ## loop back in and amplify without bound.
 # [[pipelines.plugin_sinks]]
@@ -441,9 +461,12 @@
 # port = 9440                           # Required (example)
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
-# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits and reads its files later
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits, and a source that can reads later
+# wait_timeout_ms = 60000               # With wait: once the sink delivered nothing for so long its full queue drops, until it delivers again; 0 = waits without end
+# max_batch_count = 256
+# max_batch_bytes = 1048576
 # dial_timeout_ms = 5000
-# write_timeout_ms = 5000
+# request_timeout_ms = 10000            # Covers a batch's write and the source's answer
 # backoff_min_ms = 500
 # backoff_max_ms = 30000                # Below backoff_min_ms: 30000
 # keep_alive = true                     # false: no TCP keep-alive
@@ -475,7 +498,8 @@
 # ingest_path = "/ingest"               # Starts with "/", clean (one trailing "/" allowed), none of { } % ? #; not "/auth"
 # node = ""                             # Origin label, kept across hops; empty = this machine's host name
 # buffer_size = 1000
-# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits and reads its files later
+# on_full = "drop"                      # drop|wait: a full queue drops entries, or the pipeline waits, and a source that can reads later
+# wait_timeout_ms = 60000               # With wait: once the sink delivered nothing for so long its full queue drops, until it delivers again; 0 = waits without end
 # max_batch_count = 100
 # max_batch_bytes = 1048576
 # flush_interval_ms = 1000

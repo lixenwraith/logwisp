@@ -1,7 +1,7 @@
 package tcpchain
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -32,7 +32,9 @@ func init() {
 	}
 }
 
-// TCPChainSink forwards structured entries to a downstream tcp_chain source
+// TCPChainSink sends the batches of a sink.Sender to a downstream tcp_chain
+// source over one lasting connection, a frame each, and reads its answer:
+// delivery is at least once a batch
 type TCPChainSink struct {
 	id      string
 	proxy   *session.Proxy
@@ -47,34 +49,24 @@ type TCPChainSink struct {
 	// Authorization: mtls pins the downstream server's identity; scram logs this sink in
 	auth *authz.Policy
 
-	input  *core.Queue[core.TransportEvent]
+	sender *sink.Sender
 	logger *log.Logger
 
-	// conn and the backoff state are owned exclusively by the run loop goroutine.
-	// failures survives a link that dies right after connecting, so a refusing
-	// source is retried with growing delays rather than in a tight loop.
-	conn          net.Conn
-	link          *link // conn's end, as its reader saw it
-	connectedAt   time.Time
-	failures      int
-	everConnected bool
-	dialTimeout   time.Duration
-	writeTimeout  time.Duration
-	enc           *chain.Encoder
-	events        []core.TransportEvent // those being written, reused
-	batch         []byte
+	// The link is the sender's goroutine's alone
+	conn        net.Conn
+	reader      *bufio.Reader // the source's answers
+	unhook      func() bool   // ends the watch that closes conn at shutdown
+	frame       []byte        // a batch's head, reused
+	dialTimeout time.Duration
+	reqTimeout  time.Duration
 
 	done      chan struct{}
 	wg        sync.WaitGroup
 	startTime time.Time
 
-	totalProcessed atomic.Uint64
-	writeErrors    atomic.Uint64
-	reconnects     atomic.Uint64
-	synthesized    atomic.Uint64
-	oversized      atomic.Uint64 // entries whose line a chain source would refuse
-	connected      atomic.Bool
-	lastProcessed  core.AtomicTime
+	reconnects    atomic.Uint64
+	everConnected bool
+	connected     atomic.Bool
 }
 
 // NewTCPChainSinkPlugin creates a tcp_chain sink through plugin factory
@@ -117,20 +109,36 @@ func NewTCPChainSinkPlugin(
 	}
 
 	t := &TCPChainSink{
-		id:           id,
-		proxy:        proxy,
-		config:       opts,
-		node:         node,
-		addr:         net.JoinHostPort(opts.Host, strconv.FormatInt(opts.Port, 10)),
-		network:      network,
-		tlsConfig:    tlsCfg,
-		auth:         authPolicy,
-		input:        core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
-		done:         make(chan struct{}),
-		logger:       logger,
-		dialTimeout:  time.Duration(opts.DialTimeoutMS) * time.Millisecond,
-		writeTimeout: time.Duration(opts.WriteTimeoutMS) * time.Millisecond,
-		enc:          chain.NewEncoder(),
+		id:          id,
+		proxy:       proxy,
+		config:      opts,
+		node:        node,
+		addr:        net.JoinHostPort(opts.Host, strconv.FormatInt(opts.Port, 10)),
+		network:     network,
+		tlsConfig:   tlsCfg,
+		auth:        authPolicy,
+		done:        make(chan struct{}),
+		logger:      logger,
+		dialTimeout: time.Duration(opts.DialTimeoutMS) * time.Millisecond,
+		reqTimeout:  time.Duration(opts.RequestTimeoutMS) * time.Millisecond,
+	}
+	// No interval: what is queued goes at once, and the answer paces the next
+	t.sender = &sink.Sender{
+		Component:   "tcp_chain_sink",
+		Target:      t.addr,
+		Node:        node,
+		ID:          id,
+		Input:       core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
+		Logger:      logger,
+		Send:        t.send,
+		Delivered:   func() { proxy.UpdateActivity(t.session.ID) },
+		MaxCount:    opts.MaxBatchCount,
+		MaxBytes:    opts.MaxBatchBytes,
+		Timeout:     t.reqTimeout,
+		BackoffMin:  time.Duration(opts.BackoffMinMS) * time.Millisecond,
+		BackoffMax:  time.Duration(opts.BackoffMaxMS) * time.Millisecond,
+		Waits:       opts.OnFull == "wait",
+		WaitTimeout: time.Duration(opts.WaitTimeoutMS) * time.Millisecond,
 	}
 
 	t.session = proxy.CreateSession(
@@ -158,7 +166,7 @@ func NewTCPChainSinkPlugin(
 
 // Capabilities returns supported capabilities
 func (t *TCPChainSink) Capabilities() []core.Capability {
-	caps := []core.Capability{core.CapSessionAware}
+	caps := []core.Capability{core.CapSessionAware, core.CapConfirm}
 	if t.tlsConfig != nil {
 		caps = append(caps, core.CapTLS)
 	}
@@ -173,15 +181,17 @@ func (t *TCPChainSink) Capabilities() []core.Capability {
 
 // Input returns the queue transport events are offered to
 func (t *TCPChainSink) Input() *core.Queue[core.TransportEvent] {
-	return t.input
+	return t.sender.Input
 }
 
-// Start launches the forwarding loop; connection is established lazily so
+// Start launches the sender; the link is made with the first batch, so
 // pipeline start does not depend on downstream availability
 func (t *TCPChainSink) Start(ctx context.Context) error {
 	t.startTime = time.Now()
-	t.wg.Add(1)
-	go t.runLoop(ctx)
+	t.wg.Go(func() {
+		defer t.closeConn()
+		t.sender.Run(ctx, t.done)
+	})
 
 	t.logger.Info("msg", "TCP chain sink started",
 		"component", "tcp_chain_sink",
@@ -190,7 +200,7 @@ func (t *TCPChainSink) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop delivers what is queued within sink.FlushBound, then ends the loop
+// Stop delivers what is queued within sink.FlushBound, then ends the sender
 func (t *TCPChainSink) Stop() {
 	t.logger.Info("msg", "Stopping TCP chain sink",
 		"component", "tcp_chain_sink",
@@ -203,177 +213,88 @@ func (t *TCPChainSink) Stop() {
 		t.proxy.RemoveSession(t.session.ID)
 	}
 
+	processed, _ := t.sender.Processed()
 	t.logger.Info("msg", "TCP chain sink stopped",
 		"component", "tcp_chain_sink",
 		"instance_id", t.id,
-		"total_processed", t.totalProcessed.Load())
+		"total_processed", processed)
 }
 
 // GetStats returns sink statistics
 func (t *TCPChainSink) GetStats() sink.SinkStats {
-	lastProc := t.lastProcessed.Load()
 	var active int64
 	if t.connected.Load() {
 		active = 1
 	}
 	details := map[string]any{
-		"target":       t.addr,
-		"node":         t.node,
-		"tls":          t.tlsConfig != nil,
-		"connected":    t.connected.Load(),
-		"reconnects":   t.reconnects.Load(),
-		"write_errors": t.writeErrors.Load(),
-		"synthesized":  t.synthesized.Load(),
-		"oversized":    t.oversized.Load(),
+		"target":     t.addr,
+		"node":       t.node,
+		"tls":        t.tlsConfig != nil,
+		"connected":  t.connected.Load(),
+		"reconnects": t.reconnects.Load(),
 	}
+	maps.Copy(details, t.sender.Stats())
 	maps.Copy(details, t.auth.Stats())
 
+	processed, last := t.sender.Processed()
 	return sink.SinkStats{
 		ID:                t.id,
 		Type:              "tcp_chain",
-		TotalProcessed:    t.totalProcessed.Load(),
+		TotalProcessed:    processed,
 		ActiveConnections: active,
 		StartTime:         t.startTime,
-		LastProcessed:     lastProc,
+		LastProcessed:     last,
 		Details:           details,
 	}
 }
 
-// runLoop consumes transport events and forwards them downstream
-func (t *TCPChainSink) runLoop(ctx context.Context) {
-	defer t.wg.Done()
-	defer t.closeConn()
-
-	// Stop leaves sink.FlushBound to deliver the queue, so a finite input
-	// arrives whole; a connect, exchange or link still open then ends
-	ctx, cancel := sink.FlushContext(ctx, t.done, t.writeTimeout)
-	defer cancel()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.done:
-			for t.input.Len() > 0 {
-				if !t.forward(ctx) {
-					return
-				}
-			}
-			return
-		case <-t.input.Ready():
-			if !t.forward(ctx) {
-				return
-			}
-		}
+// send writes one batch as a frame and reads the source's answer, within the
+// request timeout and no later than until when it is set: the sender's Send.
+// A link that fails once it has carried a batch was closed by its source while
+// idle, or with it: the batch goes once more, on a new one.
+func (t *TCPChainSink) send(ctx context.Context, body []byte, until time.Time) (transient bool, err error) {
+	deadline := time.Now().Add(t.reqTimeout)
+	if !until.IsZero() && until.Before(deadline) {
+		deadline = until
 	}
-}
-
-// forward writes the events queued, core.SinkWriteBatchBytes a write; false
-// once shutdown ends the delivery
-func (t *TCPChainSink) forward(ctx context.Context) (ok bool) {
-	t.events = sink.Take(t.input, t.events)
-	t.batch, ok = sink.Batches(t.batch, t.events, t.line, func(batch []byte, n int) bool {
-		if !t.deliver(ctx, batch) {
-			return false
-		}
-		t.totalProcessed.Add(uint64(n))
-		t.lastProcessed.Store(time.Now())
-		t.proxy.UpdateActivity(t.session.ID)
-		return true
-	})
-	return ok
-}
-
-// line appends event's line to dst: Batches' add. An entry json cannot
-// encode, or whose line a source would refuse, is dropped
-func (t *TCPChainSink) line(dst []byte, event core.TransportEvent) []byte {
-	entry, synthesized := chain.EntryFromEvent(event, t.node, t.id)
-	if synthesized {
-		t.synthesized.Add(1)
-	}
-	line, err := t.enc.Append(dst, entry)
-	if err != nil {
-		if errors.Is(err, chain.ErrEntryTooLong) {
-			t.oversized.Add(1)
-		} else {
-			t.logger.Error("msg", "Failed to marshal chain entry",
-				"component", "tcp_chain_sink",
-				"error", err)
-		}
-	}
-	return line
-}
-
-// link is one connection's end: closed once the source closed or refused it,
-// refused set before
-type link struct {
-	ended   chan struct{}
-	refused bool
-}
-
-// deliver writes buf, holding what the socket has not taken across reconnects
-// until sent or shutdown; a line it took whole before a failure is not sent
-// again. Backpressure during outage propagates to the pipeline's drop counter.
-func (t *TCPChainSink) deliver(ctx context.Context, buf []byte) bool {
-	for {
-		if t.conn != nil && t.ended() {
-			t.dropEnded()
-		}
+	for used := t.conn != nil; ; used = false {
 		if t.conn == nil {
-			if t.failures > 0 && !t.waitBackoff(ctx, t.failures) {
-				return false
-			}
-			if err := t.connect(ctx); err != nil {
-				if ctx.Err() != nil {
-					return false
-				}
-				t.failures++
-				if errors.Is(err, authz.ErrRefused) || errors.As(err, new(*tls.CertificateVerificationError)) {
-					// A refusal, or a server failing its CA or pin, is
-					// configuration, not weather: show it by default
-					t.logger.Warn("msg", "Chain connect refused",
-						"component", "tcp_chain_sink",
-						"target", t.addr,
-						"attempt", t.failures,
-						"error", err)
-				} else {
-					t.logger.Debug("msg", "Chain connect failed",
-						"component", "tcp_chain_sink",
-						"target", t.addr,
-						"attempt", t.failures,
-						"error", err)
-				}
-				continue
+			if err := t.connect(ctx, deadline); err != nil {
+				return true, err
 			}
 		}
-
-		t.conn.SetWriteDeadline(time.Now().Add(t.writeTimeout))
-		if n, err := t.conn.Write(buf); err != nil {
-			buf = buf[bytes.LastIndexByte(buf[:n], '\n')+1:]
-			if t.ended() { // the source's close, which its reader made ours
-				t.dropEnded()
-				continue
-			}
-			t.writeErrors.Add(1)
-			t.failures++
-			t.logger.Warn("msg", "Chain write failed",
+		answer, err := t.exchange(body, deadline)
+		switch {
+		case err == nil && answer.Status != 0:
+			return chain.Outcome(answer.Status, answer.Error)
+		case err == nil: // a refusal the hello could not show, as a scram source's of a sink without
+			err = fmt.Errorf("%w: server: %s", authz.ErrRefused, answer.Error)
+			t.logger.Warn("msg", "Chain link refused",
 				"component", "tcp_chain_sink",
 				"target", t.addr,
 				"error", err)
-			t.closeConn()
-			continue
 		}
-		// Healthy once it outlives the shortest backoff
-		if t.failures > 0 && time.Since(t.connectedAt) >= time.Duration(t.config.BackoffMinMS)*time.Millisecond {
-			t.failures = 0
+		t.closeConn()
+		if !used || ctx.Err() != nil || errors.Is(err, authz.ErrRefused) {
+			return true, err
 		}
-		return true
 	}
 }
 
-// connect performs a single dial (+ TLS handshake) + hello attempt
-func (t *TCPChainSink) connect(ctx context.Context) error {
-	nd := net.Dialer{Timeout: t.dialTimeout}
+// exchange is one frame and its answer on the link
+func (t *TCPChainSink) exchange(body []byte, deadline time.Time) (answer chain.Answer, err error) {
+	t.conn.SetDeadline(deadline)
+	t.frame = chain.AppendLine(t.frame[:0], chain.Frame{Bytes: int64(len(body))})
+	frame := net.Buffers{t.frame, body} // one write where the link takes both at once
+	if _, err = frame.WriteTo(t.conn); err == nil {
+		err = chain.ReadLine(t.reader, &answer)
+	}
+	return answer, err
+}
+
+// connect performs a single dial (+ TLS handshake) + hello attempt, by deadline
+func (t *TCPChainSink) connect(ctx context.Context, deadline time.Time) error {
+	nd := net.Dialer{Timeout: t.dialTimeout, Deadline: deadline}
 	if t.config.KeepAlive {
 		nd.KeepAliveConfig = net.KeepAliveConfig{
 			Enable: true,
@@ -395,37 +316,25 @@ func (t *TCPChainSink) connect(ctx context.Context) error {
 	} else {
 		conn, err = nd.DialContext(ctx, t.network, t.addr)
 	}
-	if err != nil {
-		return err
+	var r *bufio.Reader
+	if err == nil {
+		if r, err = t.auth.Greet(ctx, conn, t.node, chain.StreamVersion); err != nil {
+			conn.Close()
+		}
 	}
-
-	r, err := t.auth.Greet(ctx, conn, t.node)
 	if err != nil {
-		conn.Close()
-		return err
-	}
-	// A source never writes once a link is up: a line is a refusal this sink
-	// could not otherwise see, EOF a close. Stop writing into either. The end
-	// of ctx closes the link too, cutting short a write in flight.
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	l := &link{ended: make(chan struct{})}
-	t.wg.Add(1)
-	go func() {
-		defer t.wg.Done()
-		err := authz.AwaitClose(r)
-		stop()
-		conn.Close()
-		if l.refused = errors.Is(err, authz.ErrRefused); l.refused {
-			t.logger.Warn("msg", "Chain link refused",
+		if errors.Is(err, authz.ErrRefused) || errors.As(err, new(*tls.CertificateVerificationError)) {
+			// A refusal, or a server failing its CA or pin, is configuration,
+			// not weather: show it by default
+			t.logger.Warn("msg", "Chain connect refused",
 				"component", "tcp_chain_sink",
 				"target", t.addr,
 				"error", err)
 		}
-		close(l.ended)
-	}()
-	t.connectedAt = time.Now()
-
-	t.conn, t.link = conn, l
+		return err
+	}
+	// The end of ctx closes the link, cutting short a write or a wait in flight
+	t.conn, t.reader, t.unhook = conn, r, context.AfterFunc(ctx, func() { conn.Close() })
 	t.connected.Store(true)
 	if t.everConnected {
 		t.reconnects.Add(1)
@@ -440,53 +349,12 @@ func (t *TCPChainSink) connect(ctx context.Context) error {
 	return nil
 }
 
-// closeConn tears down the current connection (run loop goroutine only)
+// closeConn tears down the current connection (the sender's goroutine only)
 func (t *TCPChainSink) closeConn() {
 	if t.conn != nil {
+		t.unhook()
 		t.conn.Close()
-		t.conn, t.link = nil, nil
+		t.conn, t.reader = nil, nil
 	}
 	t.connected.Store(false)
-}
-
-// ended reports a link its source closed or refused; a conn no reader
-// watches has none
-func (t *TCPChainSink) ended() bool {
-	if t.link == nil {
-		return false
-	}
-	select {
-	case <-t.link.ended:
-		return true
-	default:
-		return false
-	}
-}
-
-// dropEnded lets go of a link its source ended. A refusal, or a link that did
-// not outlive backoff_min_ms, is a failure, so such a source is redialled
-// with growing waits; a long link's close (the source's idle timeout) is not,
-// and the next entry dials at once.
-func (t *TCPChainSink) dropEnded() {
-	if t.link.refused || time.Since(t.connectedAt) < time.Duration(t.config.BackoffMinMS)*time.Millisecond {
-		t.failures++
-	} else {
-		t.failures = 0
-	}
-	t.closeConn()
-}
-
-// waitBackoff sleeps for the computed delay, interruptible by shutdown
-func (t *TCPChainSink) waitBackoff(ctx context.Context, failures int) bool {
-	minD := time.Duration(t.config.BackoffMinMS) * time.Millisecond
-	maxD := time.Duration(t.config.BackoffMaxMS) * time.Millisecond
-	timer := time.NewTimer(chain.BackoffDelay(minD, maxD, failures))
-	defer timer.Stop()
-
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
 }

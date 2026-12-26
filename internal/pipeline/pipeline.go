@@ -1,12 +1,13 @@
 // Package pipeline runs one pipeline: its sources through the flow to its
 // sinks, which start before the sources and stop after them. A full sink drops
-// its events, counted for it, unless it declares core.CapBackpressure or their
-// source asks what became of them (core.Receipt): then dispatch waits. A tap
-// copies what the flow decides to a viewer; SetFlow swaps the flow live.
+// its events, counted for it, unless it declares core.CapBackpressure: then
+// dispatch waits. A source that asks is told what became of its entries
+// (core.Receipt). A tap copies what the flow decides to a viewer.
 package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -38,8 +39,9 @@ type Pipeline struct {
 	flow    atomic.Pointer[flow.Flow]
 	swapped chan struct{} // a flow set that the heartbeat has not taken up
 
-	outlets []*outlet // the sinks as dispatch offers them events, in order
-	formats bool      // a sink writes the payload: chain sinks send the entry
+	outlets []*outlet          // the sinks as dispatch offers them events, in order
+	answers map[string]*outlet // by source: the sink whose answer its batches wait for
+	formats bool               // a sink writes the payload: chain sinks send the entry
 
 	tap atomic.Pointer[core.Tap] // a viewer's copy of what the flow decides
 
@@ -100,7 +102,7 @@ func (o *outlet) tell() {
 		"sink", o.id,
 		"dropped", o.untold,
 		"dropped_in_all", o.dropped.Load(),
-		"hint", "raise its buffer_size, or have a chain sink wait: on_full = \"wait\"")
+		"hint", "raise its buffer_size, or have the sink wait: on_full = \"wait\"")
 	o.due, o.untold, o.told = nil, 0, time.Now()
 }
 
@@ -140,6 +142,11 @@ func NewPipeline(
 		sessionManager.Stop()
 		return nil, err
 	}
+	if err := pipeline.resolveAnswers(); err != nil {
+		pipelineCancel()
+		sessionManager.Stop()
+		return nil, err
+	}
 	pipeline.warnUnlabelled()
 	pipeline.warnUnkept()
 	pipeline.formats = slices.ContainsFunc(cfg.PluginSinks, func(c config.PluginSinkConfig) bool {
@@ -173,18 +180,29 @@ func (p *Pipeline) warnUnlabelled() {
 	}
 }
 
-// warnUnkept reports, when built, an http sink keeping no replay in a pipeline
-// whose file source reads files from their start: that read is over as lw
-// starts, before a browser can open a stream
+// warnUnkept reports, when built, what a file source reading its files from
+// their start costs: an http sink that keeps no replay gets nothing of it, the
+// read being over before a browser can open a stream; a chain sink gets all of
+// it again at every start and reload, unless the source keeps its places
 func (p *Pipeline) warnUnkept() {
-	start := slices.ContainsFunc(p.Config.PluginSources, func(c config.PluginSourceConfig) bool {
+	start, again := false, false
+	for _, c := range p.Config.PluginSources {
 		if c.Type != "file" {
-			return false
+			continue
 		}
-		o, err := config.Decode[config.FileSourceOptions]("source", c.Type, c.Config)
-		return err == nil && o.From == "start"
-	})
+		if o, err := config.Decode[config.FileSourceOptions]("source", c.Type, c.Config); err == nil && o.From == "start" {
+			start, again = true, again || o.PositionFile == ""
+		}
+	}
 	for _, c := range p.Config.PluginSinks {
+		plugin, _ := config.LookupPlugin("sink", c.Type)
+		if again && plugin.Side == config.Dialer {
+			again = false // once a pipeline
+			p.logger.Warn("msg", "Files read from their start are sent again whole at every start and reload",
+				"pipeline", p.Config.Name,
+				"sink", c.ID,
+				"hint", "position_file on the file source keeps how far they were sent")
+		}
 		if !start || c.Type != "http" {
 			continue
 		}
@@ -195,6 +213,36 @@ func (p *Pipeline) warnUnkept() {
 				"hint", "replay_lines=N on the sink gives each new stream the last N entries")
 		}
 	}
+}
+
+// resolveAnswers finds, for each source set to confirm, the sink whose answer
+// its batches wait for: the one it names, or the pipeline's only one
+func (p *Pipeline) resolveAnswers() error {
+	p.answers = map[string]*outlet{}
+	for id, src := range p.Sources {
+		a, ok := src.(source.Asker)
+		if !ok {
+			continue
+		}
+		name, confirms := a.Confirms()
+		if !confirms {
+			continue
+		}
+		i := slices.IndexFunc(p.outlets, func(o *outlet) bool { return o.id == name })
+		switch {
+		case name == "" && len(p.outlets) == 1:
+			i = 0
+		case name == "":
+			return p.part("source", id, errors.New("confirm: several sinks, and confirm_sink names none"))
+		case i < 0:
+			return p.part("source", id, fmt.Errorf("confirm_sink: no sink %q", name))
+		}
+		if !p.outlets[i].confirms {
+			return p.part("source", id, fmt.Errorf("confirm: sink %q cannot say what became of a batch", p.outlets[i].id))
+		}
+		p.answers[id] = p.outlets[i]
+	}
+	return nil
 }
 
 func (p *Pipeline) initializeComponents() error {
@@ -394,7 +442,7 @@ func (p *Pipeline) process(source string, q *core.Queue[core.LogEntry]) {
 				entry.Receipt.Settle(1, true) // left out on purpose
 			}
 		}
-		p.dispatch(events)
+		p.dispatch(events, p.answers[source])
 		clear(entries) // nothing of a batch is held while the next is awaited
 		clear(events)
 	}
@@ -414,7 +462,7 @@ func (p *Pipeline) beat(ctx context.Context) {
 			if t := p.tap.Load(); t != nil {
 				t.Offer(core.Tapped{Pipeline: p.Config.Name, Event: event})
 			}
-			p.dispatch([]core.TransportEvent{event})
+			p.dispatch([]core.TransportEvent{event}, nil)
 		case <-p.swapped:
 			return
 		case <-ctx.Done():
@@ -446,30 +494,115 @@ func (p *Pipeline) SetFlow(cfg *config.FlowConfig, f *flow.Flow) {
 }
 
 // dispatch offers the events to every sink. A full sink drops them, counted
-// for it alone, so it cannot stall its siblings, except a backpressure sink,
-// which is waited for until Stop: one with room still takes them then. Events
-// whose source asks after them wait at any sink: it can send them later, and a
-// drop would have it send them to the others again. A sink that cannot say what
-// became of them has done with them at the hand-over.
-func (p *Pipeline) dispatch(events []core.TransportEvent) {
+// for it alone, so it cannot stall its siblings, unless it asks to be waited
+// for (core.CapBackpressure), until Stop. Where a peer waits to hear of them,
+// answers is the sink that says: it is waited for until the peer gives up, and
+// its siblings get what it has.
+func (p *Pipeline) dispatch(events []core.TransportEvent, answers *outlet) {
 	if len(events) == 0 {
 		return
 	}
-	asked := core.Share(events, len(p.outlets))
-	for _, o := range p.outlets {
-		taken := false
-		if input := o.sink.Input(); o.backpressure || asked {
-			taken = input.Put(p.halt, events...)
-		} else {
-			taken = input.Offer(events...)
-		}
-		if !taken && !asked {
-			o.drop(len(events))
-		}
-		if asked && !(taken && o.confirms) {
-			core.Settle(events, taken)
+	var had *outlet
+	if answers != nil && len(p.outlets) > 1 {
+		if events, had = p.confirmed(events, answers), answers; len(events) == 0 {
+			return
 		}
 	}
+	asked, until := core.Share(events, len(p.outlets))
+	for _, o := range p.outlets {
+		if o == had {
+			continue
+		}
+		input, taken := o.sink.Input(), false
+		waited := o.confirms && !until.IsZero()
+		switch {
+		case waited:
+			taken = input.PutBy(p.halt, until, events...)
+		case o.backpressure:
+			taken = input.Put(p.halt, events...)
+		default:
+			taken = input.Offer(events...)
+		}
+		switch {
+		case taken && o.confirms: // the sink settles them
+		case taken:
+			core.Settle(events, true)
+		case asked && (waited || o.backpressure && p.halted()): // not dropped: sent again
+			core.Settle(events, false)
+		default: // its queue is full, or it let the pipeline go on without it
+			o.drop(len(events))
+			core.Settle(events, true)
+		}
+	}
+}
+
+func (p *Pipeline) halted() bool {
+	select {
+	case <-p.halt:
+		return true
+	default:
+		return false
+	}
+}
+
+// confirmed hands the events to the sink their peers wait for, waits for it as
+// long as they do, and tells each what became of its own. It returns those the
+// sink has, their receipts off, for its siblings: a batch that is sent again
+// was never theirs, so none gets it twice.
+func (p *Pipeline) confirmed(events []core.TransportEvent, answers *outlet) []core.TransportEvent {
+	type part struct {
+		of        *core.Receipt
+		at, n     int
+		delivered atomic.Bool
+	}
+	var parts []*part
+	var latest time.Time
+	left, done := new(atomic.Int64), make(chan struct{})
+	gated := slices.Clone(events)
+	for i := 0; i < len(events); {
+		pt := &part{of: events[i].Entry.Receipt, at: i, n: 1}
+		for i+pt.n < len(events) && events[i+pt.n].Entry.Receipt == pt.of {
+			pt.n++
+		}
+		if i += pt.n; pt.of == nil {
+			pt.delivered.Store(true) // nobody waits: its siblings' at the hand-over
+		} else {
+			left.Add(1)
+			gate := pt.of.Gate(pt.n, func(delivered bool) {
+				if pt.delivered.Store(delivered); left.Add(-1) == 0 {
+					close(done)
+				}
+			})
+			for k := pt.at; k < pt.at+pt.n; k++ {
+				gated[k].Entry.Receipt = gate
+			}
+			if gate.Until.After(latest) {
+				latest = gate.Until
+			}
+		}
+		parts = append(parts, pt)
+	}
+	taken := answers.sink.Input().PutBy(p.halt, latest, gated...)
+	if taken && left.Load() > 0 {
+		timer := time.NewTimer(time.Until(latest))
+		select {
+		case <-done:
+		case <-timer.C: // what the sink writes later comes again, to it alone
+		case <-p.halt:
+		}
+		timer.Stop()
+	}
+	rest := events[:0]
+	for _, pt := range parts {
+		delivered := taken && pt.delivered.Load()
+		pt.of.Settle(pt.n, delivered)
+		for k := pt.at; delivered && k < pt.at+pt.n; k++ {
+			event := events[k]
+			event.Entry.Receipt = nil
+			rest = append(rest, event)
+		}
+	}
+	return rest
 }
 
 // SetTap offers what the flow decides to t from the next entry on; nil stops
@@ -501,10 +634,9 @@ func (p *Pipeline) Start() error {
 	// loop keeps ids beside their queues; map order differs between loops.
 	ids := make([]string, 0, len(p.Sources))
 	subscriptions := make([]*core.Queue[core.LogEntry], 0, len(p.Sources))
-	confirms := slices.ContainsFunc(p.outlets, func(o *outlet) bool { return o.confirms })
 	for id, src := range p.Sources {
-		if a, ok := src.(source.Asker); ok && confirms {
-			a.Ask()
+		if p.answers[id] != nil {
+			src.(source.Asker).Ask()
 		}
 		ids, subscriptions = append(ids, id), append(subscriptions, src.Subscribe())
 	}

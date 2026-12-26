@@ -46,11 +46,14 @@ Package map:
 - `internal/format`: adapter over the `lixenwraith/log` formatter and
   sanitizer.
 - `internal/source`, `internal/sink`: the `Source` and `Sink` interfaces and
-  their stats, the write batching sinks share (`sink.Batch`), and the stop
-  helpers network sinks share (`sink.FlushBound`, `FlushContext`, `Drain`);
-  their subpackages are the plugins.
+  their stats, the write batching sinks share (`sink.Batch`), the stop
+  helpers network sinks share (`sink.FlushBound`, `FlushContext`, `Drain`),
+  and the delivery both chain transports run on: `sink.Sender` batches, holds
+  and retries, `source.Receiver` queues a batch whole and answers for it.
+  Their subpackages are the plugins.
 - `internal/plugin`: global factory registry populated by plugin `init()`.
-- `internal/chain`: chain wire protocol: hello preamble, entry codec, backoff.
+- `internal/chain`: chain wire protocol: hello preamble, entry codec, frames
+  and answers, backoff. `internal/config` imports it, so it links no logger.
 - `internal/tlsx`: the single seam between `TLSOptions` and `crypto/tls`; also
   the certificates `lw tls` writes and a listener makes at startup, pins and
   startup warnings.
@@ -99,9 +102,8 @@ instance of a single type fails, naming both pipelines.
    limit at most, and a full one refuses a batch whole. The random source
    does not wait: a full subscriber queue adds the batch to its
    `dropped_entries` counter. The others hold back: the console and file
-   sources read later, the `tcp_chain` source stops reading a link and the
-   `http_chain` source refuses a batch with a retryable `503`, so the edge
-   holds what the relay cannot take.
+   sources read later, and the chain sources refuse a batch for its sender
+   to send again, so the edge holds what the relay cannot take.
 2. **Flow** applies, in order: rate limit → filter chain → formatter. A rate
    limit or filter drop, or a format failure, ends the entry's life and
    increments `flow.total_dropped`, a filter's also `flow.total_filtered`.
@@ -114,8 +116,7 @@ instance of a single type fails, naming both pipelines.
    unless a viewer's tap shows the payload: its events carry the entry
    alone, and `flow.total_formatted` does not count them.
 4. **Dispatch** offers a batch's events to every sink's input queue without
-   waiting, except to a sink declaring `CapBackpressure`, and for events whose
-   source asks what becomes of them.
+   waiting, except to a sink declaring `CapBackpressure`.
 
 A heartbeat joins at step 4: the flow writes it in its format with a
 structured `Entry`, and the pipeline offers it to the tap and dispatches it,
@@ -144,30 +145,38 @@ structured entry rather than shipping whatever text the local formatter chose.
 
 A source that asks gives the entries of a batch one `core.Receipt`. Whoever ends
 an entry's way settles it, once for each sink: the pipeline as delivered for one
-left out on purpose, or handed to a sink that cannot say, and as lost for one a
-stop cut off; a sink declaring `CapConfirm` (`file`, `http_chain`) once it has
-written or delivered it, or lost it. The last to settle runs the source's answer.
-A batch costs an atomic operation a sink, and one without a receipt nothing.
+left out on purpose, dropped at a full sink, or handed to a sink that cannot say,
+and as lost for one a stop cut off; a sink declaring `CapConfirm` (`file` and
+the chain sinks) once it has written or delivered it, or lost it. The last to
+settle runs the source's answer. A batch costs an atomic operation a sink, and
+one without a receipt nothing.
 
 - The receipts of what must arrive in its order share a `core.Run`. Once a part of
   it is lost its source sends all from there again, so the pipeline and the sinks
   leave out the rest: delivered, it would come before what was lost.
-- `Urgent` says that a peer waits for the answer. A sink then sends at once, and
-  says lost at a first failure. An entry of a source that can wait is held, and
-  tried again until a stop.
+- `Until` is when a peer stops waiting for the answer. A sink sends such a batch
+  alone and at once, gives its receiver no longer than that, and says lost at a
+  first failure; dispatch waits as long at a full sink that can say, and no longer.
+  An entry of a source that can wait is held by the sink that has it, and tried
+  again until a stop.
+- Asking makes nothing wait: a full sink drops an asked-after entry as any other,
+  unless it declares `CapBackpressure`.
 - The `file` source with a `position_file` moves a file's place on disk past a
-  batch once it and all before it are delivered, and leaves it before one that is
-  lost: the next start sends from there. The `http_chain` source answers its
-  request.
-- The pipeline has an `http_chain` source ask only where one of its sinks can say
-  (`source.Asker`), and has a `file` source keep its last places once the sinks have
+  batch once it and all before it are settled, and leaves it before one that is
+  lost: the next start sends from there. A chain source answers its batch.
+- A chain source that confirms (`source.Asker`) waits for one sink, the one it
+  names or the pipeline's only one. In a pipeline of several, dispatch hands a
+  batch to that sink under a receipt of its own (`Receipt.Gate`), waits for it as
+  long as the peer does, and gives the others what it has, their receipts off:
+  a batch that is sent again never reached them.
+- The pipeline has a `file` source keep its last places once the sinks have
   stopped (`source.Keeper`).
 
 ### Back-pressure and drops
 
-An entry whose source asks after it is waited for at every stage. For the others
-the policy is to **never block**, except where waiting loses nothing or is asked
-for (`on_full = "wait"` on a chain sink). Each stage drops and counts instead:
+The policy is to **never block**, except where waiting loses nothing or is asked
+for (`on_full = "wait"` on a `file` or chain sink). Each stage drops and counts
+instead:
 
 - Source → subscriber: a full queue drops the batch; source
   `dropped_entries`. Every source but random waits instead, or, as
@@ -181,7 +190,9 @@ for (`on_full = "wait"` on a chain sink). Each stage drops and counts instead:
   it runs. A sink declaring `core.CapBackpressure` makes dispatch wait
   instead; `Stop` ends the wait. The console sink does, so a filter loses no
   line to a slow reader and its pipeline runs at the reader's pace, and so do
-  the null, http and tcp sinks, whose own loops wait on nothing.
+  the null, http and tcp sinks, whose own loops wait on nothing. Where a peer
+  waits for the answer (`confirm`), a full sink that can say is waited for
+  until the peer gives up.
 - TCP/HTTP sink → client queue: a full queue drops the batch for that client
   only; sink `dropped_writes`.
 - Flow → tap: a full tap drops the record, copying nothing, which the live
@@ -197,14 +208,15 @@ and a sink or a client's writer takes all that is queued at once. A burst
 larger than the queue can still outrun it: see
 [Buffers](operations.md#buffers).
 
-The chain sinks are the deliberate exceptions. The `tcp_chain` sink holds a
-line across reconnects until it is written or the sink stops (shutdown or
-reload, after `sink.FlushBound`); the `http_chain` sink retries a batch with
-backoff, and drops it only on a non-retryable response or on shutdown
-(`dropped_batches`), and never what a source asks after. Either way a downstream
-outage propagates backwards as a full input buffer: it surfaces as
-`total_dropped_by_sink` on the pipeline, or stops the reading of a source that can
-wait, rather than as silent data loss inside the sink.
+The chain sinks are the deliberate exceptions: `sink.Sender` holds a batch
+until its source answers, retrying with backoff, and drops it only on a refusal
+for good or on shutdown, after `sink.FlushBound` (`dropped_batches`). So does a
+`file` sink with what a source asks after, while its disk refuses it. Either way
+an outage propagates backwards as a full input buffer: it surfaces as
+`total_dropped_by_sink` on the pipeline, or, where the sink waits, stops the
+reading of a source that can wait, rather than as silent data loss inside the
+sink. A sink that waits and delivers nothing for `wait_timeout_ms` lets the
+pipeline go on (`Queue.Hold`): its queue drops until it delivers again.
 
 ## Concurrency Model
 
@@ -216,9 +228,8 @@ wait, rather than as silent data loss inside the sink.
 - Each network sink runs one broadcast/broker goroutine plus, per connection, a
   writer goroutine (and for TCP, a reader goroutine that exists only to detect
   disconnects and refresh session activity).
-- Chain sinks run one run-loop goroutine that owns the pending line or batch;
-  the `tcp_chain` sink adds a reader goroutine per link that closes the link
-  when the source writes anything or closes it.
+- Chain sinks run two goroutines: one builds the next batch from the queue
+  while the other has the one before on its way, waiting for the answer.
 - Statistics are atomics; configuration and registries use RW mutexes;
   shutdown is context cancellation plus wait groups.
 
@@ -255,11 +266,11 @@ The network plugins, by role:
 - Listeners
   - `tcp` sink: raw broadcast of formatted payloads.
   - `http` sink: HTTP/1.1 SSE; HTTP/2 negotiated via ALPN when TLS is on.
-  - `tcp_chain` source: chain protocol, persistent NDJSON stream.
+  - `tcp_chain` source: chain protocol, batches framed on a lasting stream.
   - `http_chain` source: chain protocol, NDJSON batches over POST.
 - Dialers
-  - `tcp_chain` sink: chain protocol, persistent stream, auto-reconnect.
-  - `http_chain` sink: chain protocol, batched POST with retry.
+  - `tcp_chain` sink: chain protocol, a frame a batch, auto-reconnect.
+  - `http_chain` sink: chain protocol, a POST a batch.
 
 TLS is built in exactly one place, `internal/tlsx`, which exposes
 `Server(opts, host)` for listeners and `Client(opts, host)` for dialers. See
@@ -398,10 +409,9 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
   and on the `http` sink and `http_chain` source
   `requests_per_second_per_client` ([Security](security.md#per-client-limits)).
 - Chain listeners bound a single line at `core.MaxLogEntryBytes` (1 MiB); an
-  oversized line terminates a `tcp_chain` link and fails an `http_chain`
-  batch with `400`.
-- The `http_chain` source caps each request body at `max_body_bytes`, and the
-  bodies it reads at once at 64 times that.
+  oversized line fails its batch with `400`.
+- The chain sources cap each batch's body at `max_body_bytes`, and the bodies
+  they read at once at 64 times that.
 - File sinks rotate on size, cap total rotated size, honour a retention
   window, and with `min_disk_free_mb` delete the oldest files to keep that
   much disk free.
@@ -452,19 +462,34 @@ answer `{"value": ...}` or `{"error", "path", "pipeline", "node", "key",
 - `http_chain` trades latency for efficiency: entries wait up to
   `flush_interval_ms` (default 1 s) before a batch is sent.
 - What it costs to say what became of an entry: 500k lines of 120 bytes in batches
-  of 100, median of nine runs (seven with four senders), same machine. *Kept* is
-  with a `position_file` and `on_full = "wait"`; lw answers `http_chain` batches
-  after the write in any case, so one sender that waits for each answer sends
-  less, and four no less.
+  of 100, median of nine runs, same machine. *Kept* is with a `position_file` and
+  `on_full = "wait"`.
 
   ```
                                          v0.48.0   v0.49.0      kept
   file to http_chain, lines/s               320k      340k      381k
     allocations a line                      1.64      1.64      1.67
-  http_chain to file, one sender            286k      243k
-    four senders                            436k      437k
-    allocations a line                      1.85      1.86
   1000 quiet files, share of one core       4.3%      4.0%      5.5%
+  ```
+- An `http_chain` source that confirms answers after the write, so one sender
+  that waits for each answer sends less, and four no less; v0.49.0 confirmed
+  wherever a sink could say. Lines a second into a `file` sink, the same load,
+  median of seven alternating runs (five with four senders), on four cores:
+
+  ```
+                    v0.48.0   v0.49.0   v0.50.0   confirm
+  one sender           332k      268k      333k      258k
+  four senders         534k      557k      519k      552k
+  ```
+- A `tcp_chain` link answers each batch since v0.50.0, where it sent lines
+  nobody answered for: a sender waits for the receiver's yes, and builds its
+  next batch meanwhile. Lines a second through a link, 1M lines of 120 bytes
+  from a file to a file, the sender waiting at its full queue, median of three:
+
+  ```
+                 v0.49.0   v0.50.0
+  tcp_chain         516k      422k
+  http_chain        205k      236k
   ```
 - Scale out with more pipelines per process, more sinks per pipeline, or more
   nodes chained together.

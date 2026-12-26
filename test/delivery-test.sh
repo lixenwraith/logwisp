@@ -4,7 +4,7 @@
 # full queue, a stop while the receiver is down, a refused token, files that are
 # not there yet. Then a minute of it all: 200 numbered lines a second, their file
 # rotated as it goes, both ends killed in turns, the receiver's disk full for ten
-# seconds of it.
+# seconds of it. Over http_chain, or with CHAIN=tcp over tcp_chain.
 # Requires: bash 5+, coreutils, openssl, prlimit. Linux dev host only. One-shot:
 # either mode runs the checks and exits.
 
@@ -21,7 +21,8 @@ PORT_STOP=15904
 PORT_RELOAD=15905
 PORT_TOKEN=15906
 PORT_SOAK=15907
-BURST=2000 # lines at once, past what the queues of a pipeline hold
+CHAIN=${CHAIN:-http} # the link's transport: http or tcp
+BURST=2000           # lines at once, past what the queues of a pipeline hold
 SOAK=12000 # lines, 200 a second
 e2e_init "$@"
 
@@ -38,7 +39,7 @@ down() { # NAME [SIGNAL]
 }
 
 # receiver FILE NAME PORT [FILE_SINK_LINES]: a pipeline that writes what peers
-# send it to NAME/out/out.log, as it came
+# send it to NAME/out/out.log, as it came, and answers them once it has
 receiver() {
 	mkdir -p "$RUN/$2/out"
 	cat >>"$CONF/$1.toml" <<X
@@ -48,10 +49,11 @@ name = "$2"
 type = "raw"
 [[pipelines.plugin_sources]]
 id = "in"
-type = "http_chain"
+type = "${CHAIN}_chain"
 [pipelines.plugin_sources.config]
 host = "127.0.0.1"
 port = $3
+confirm = true
 [pipelines.plugin_sources.config.tls]
 enabled = true
 cert_file = "$PKI/receiver.crt"
@@ -71,7 +73,8 @@ X
 # sender FILE NAME PORT [CHAIN_SINK_LINES [FILE_SOURCE_LINES]]: one that follows
 # NAME/in/app.log, its place kept unless told otherwise, and sends its lines to PORT
 sender() {
-	local place="position_file = \"$RUN/$2/app.places\""
+	local place="position_file = \"$RUN/$2/app.places\"" gather=
+	[[ $CHAIN == http ]] && gather='flush_interval_ms = 200'
 	mkdir -p "$RUN/$2/in"
 	: >"$RUN/$2/in/app.log"
 	cat >>"$CONF/$1.toml" <<X
@@ -87,11 +90,11 @@ raw = true
 ${5:-$place}
 [[pipelines.plugin_sinks]]
 id = "fwd"
-type = "http_chain"
+type = "${CHAIN}_chain"
 [pipelines.plugin_sinks.config]
 host = "127.0.0.1"
 port = $3
-flush_interval_ms = 200
+$gather
 ${4:-backoff_max_ms = 1000}
 [pipelines.plugin_sinks.config.tls]
 enabled = true
@@ -152,7 +155,7 @@ sender room_send room $PORT_ROOM
 receiver burst_recv drop $PORT_DROP
 receiver burst_recv wait $PORT_WAIT
 sender drop_send drop $PORT_DROP $'backoff_max_ms = 1000\nbuffer_size = 16' 'from = "start"'
-sender wait_send wait $PORT_WAIT $'backoff_max_ms = 1000\nbuffer_size = 16\non_full = "wait"' 'from = "start"'
+sender wait_send wait $PORT_WAIT $'backoff_max_ms = 1000\nbuffer_size = 16\non_full = "wait"\nwait_timeout_ms = 0' 'from = "start"'
 receiver stop_recv stop $PORT_STOP
 receiver stop_recv reload $PORT_RELOAD
 sender stop_send stop $PORT_STOP
@@ -160,7 +163,7 @@ sender reload_send reload $PORT_RELOAD
 receiver token_recv token $PORT_TOKEN
 sender token_send token $PORT_TOKEN $'backoff_min_ms = 20000\nbackoff_max_ms = 20000'
 receiver soak_recv soak $PORT_SOAK
-sender soak_send soak $PORT_SOAK $'backoff_max_ms = 1000\non_full = "wait"'
+sender soak_send soak $PORT_SOAK $'backoff_max_ms = 1000\non_full = "wait"\nwait_timeout_ms = 0'
 
 section "Files not there yet"
 sed "s|$PKI|$RUN/later|" "$CONF/room_recv.toml" >"$CONF/later.toml"
@@ -235,10 +238,15 @@ for name in stop reload; do
 	whole "after a $name all 25 lines arrive, each once and in order" $name 25
 done
 
-section "A refused token"
+section "A receiver that forgot its sender"
 check "after a new login the line goes at once: $took ms, backoff_min_ms = 20000" $((took < 5000 && $(held token) == 2))
-n=$(count token_send 'Chain login no longer valid')
-check "it was refused first ($((n)) time)" $((n == 1))
+if [[ $CHAIN == http ]]; then
+	n=$(count token_send 'Chain login no longer valid')
+	check "its token was refused first ($((n)) time)" $((n == 1))
+else
+	n=$(count token_send 'Chain link established')
+	check "its link was closed, and dialed again ($((n)) links)" $((n == 2))
+fi
 for name in room_recv room_send wait_send burst_recv stop_send reload_send stop_recv token_send token_recv; do down $name; done
 
 section "A minute of it all"
@@ -283,8 +291,12 @@ for second in 4 12; do
 	again soak_recv 1
 done
 at 20
-full=$(($(stat -c %s "$RUN/soak/out/out.log") + 100)) # in the middle of a line, most likely
-prlimit --pid "${PID[soak_recv]}" --fsize=$full: || abort "cannot limit the receiver's files" soak_recv
+# Twice: a batch written between the look and the limit is past the first, which
+# then lets nothing more in, so the second is just over what is there
+for _ in 1 2; do
+	full=$(($(stat -c %s "$RUN/soak/out/out.log") + 100)) # in the middle of a line, most likely
+	prlimit --pid "${PID[soak_recv]}" --fsize=$full: || abort "cannot limit the receiver's files" soak_recv
+done
 at 25
 again soak_send 0.3
 at 30
@@ -304,7 +316,7 @@ wait_until 30 grep -q "^line $(printf %06d $SOAK) " "$RUN/soak/out/out.log"
 read -r missing twice disorder cut <<<"$(audit soak $SOAK)"
 archives=$(ls "$RUN/soak/in" | grep -c 'app.log\.')
 info "$SOAK lines in $archives rotations, $kills kills"
-check "the full disk took no line for ten seconds, and the sender was told so $((refused)) times" $((size <= full && refused >= 2))
+check "the full disk took no line for ten seconds ($size bytes, $full the most), and the sender was told so $((refused)) times" $((size <= full && refused >= 2))
 check "every number arrives: $missing missing" $((missing == 0))
 check "in order, passing over the numbers seen already: $disorder out of it, $cut lines cut" $((disorder == 0 && cut == 0))
 info "$twice of $SOAK came more than once: what was in flight at the kills"

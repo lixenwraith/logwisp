@@ -3,6 +3,7 @@ package core
 import (
 	"runtime"
 	"sync"
+	"time"
 )
 
 // BatchEntries is the most entries a source publishes, and the pipeline takes
@@ -22,6 +23,7 @@ type Queue[T any] struct {
 	waiting int  // Puts waiting for room
 	woken   bool // ready holds a token no Take has answered yet
 	closed  bool
+	free    bool // no Put waits: its taker takes nothing for now (Hold)
 	ready   chan struct{}
 	room    chan struct{}
 }
@@ -53,22 +55,40 @@ func (q *Queue[T]) Offer(items ...T) bool {
 // Put is Offer that waits while the queue is full, until stop closes: room
 // comes first, so a closed stop loses nothing a queue with room would take
 func (q *Queue[T]) Put(stop <-chan struct{}, items ...T) bool {
+	return q.put(stop, time.Time{}, items)
+}
+
+// PutBy is Put that waits no later than by
+func (q *Queue[T]) PutBy(stop <-chan struct{}, by time.Time, items ...T) bool {
+	return q.put(stop, by, items)
+}
+
+func (q *Queue[T]) put(stop <-chan struct{}, by time.Time, items []T) bool {
+	var late <-chan time.Time // made at the first wait: a put finds room as a rule
 	q.mu.Lock()
 	for !q.add(items) {
-		if q.closed {
+		if q.closed || q.free {
 			q.pass()
 			q.mu.Unlock()
 			return false
 		}
 		q.waiting++
 		q.mu.Unlock()
+		if late == nil && !by.IsZero() {
+			timer := time.NewTimer(time.Until(by))
+			defer timer.Stop()
+			late = timer.C
+		}
+		given := false
 		select {
 		case <-q.room:
-			q.mu.Lock()
-			q.waiting--
+			given = true
 		case <-stop:
-			q.mu.Lock()
-			q.waiting--
+		case <-late:
+		}
+		q.mu.Lock()
+		q.waiting--
+		if !given {
 			q.mu.Unlock()
 			return false
 		}
@@ -109,10 +129,10 @@ func (q *Queue[T]) wake() {
 	}
 }
 
-// pass wakes a waiting Put when it has something to find: room, or the end;
-// q.mu is held
+// pass wakes a waiting Put when it has something to find: room, the end, or
+// that none is waited for; q.mu is held
 func (q *Queue[T]) pass() {
-	if q.waiting > 0 && (q.n < q.limit || q.closed) {
+	if q.waiting > 0 && (q.n < q.limit || q.closed || q.free) {
 		select {
 		case q.room <- struct{}{}:
 		default:
@@ -158,6 +178,16 @@ func (q *Queue[T]) Len() int {
 
 // Limit is how many items fill the queue
 func (q *Queue[T]) Limit() int { return q.limit }
+
+// Hold has a Put wait while the queue is full, as it does unless told
+// otherwise, or not: a taker that takes nothing for now lets the putters go,
+// and those waiting give up
+func (q *Queue[T]) Hold(wait bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.free = !wait
+	q.pass()
+}
 
 // Close ends the queue: nothing more is queued, a waiting Put gives up, and
 // Take reports the end once what was queued is taken

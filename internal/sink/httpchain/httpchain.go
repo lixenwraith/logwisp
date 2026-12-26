@@ -3,7 +3,6 @@ package httpchain
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -13,7 +12,6 @@ import (
 	"os"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/lixenwraith/logwisp/internal/authz"
@@ -38,18 +36,8 @@ const (
 	maxResponseDrain = 64 * 1024
 )
 
-// errToken marks a failure that a new login mends: the source refused the token,
-// or shows another certificate than the one its login was bound to
-var errToken = errors.New("login no longer valid")
-
-// share is how many of a batch's entries carry a receipt
-type share struct {
-	receipt *core.Receipt
-	n       int
-}
-
-// HTTPChainSink batches structured entries and posts NDJSON to a downstream
-// http_chain source. Delivery is at-least-once per batch.
+// HTTPChainSink posts the batches of a sink.Sender to a downstream http_chain
+// source: delivery is at least once a batch
 type HTTPChainSink struct {
 	id      string
 	proxy   *session.Proxy
@@ -67,28 +55,13 @@ type HTTPChainSink struct {
 	auth *authz.Policy
 
 	client *http.Client
-	input  *core.Queue[core.TransportEvent]
+	sender *sink.Sender
 	logger *log.Logger
-
-	// Batch state owned exclusively by run loop goroutine
-	batch      []byte
-	batchCount int64
-	shares     []share // the batch's entries whose source asks after them
-	urgent     bool    // a peer waits for some of those
-	enc        *chain.Encoder
 
 	reqTimeout time.Duration
 	done       chan struct{}
 	wg         sync.WaitGroup
 	startTime  time.Time
-
-	totalProcessed atomic.Uint64
-	batchesSent    atomic.Uint64
-	requestErrors  atomic.Uint64
-	droppedBatches atomic.Uint64
-	synthesized    atomic.Uint64
-	oversized      atomic.Uint64 // entries whose line a chain source would refuse
-	lastProcessed  core.AtomicTime
 }
 
 // NewHTTPChainSinkPlugin creates an http_chain sink through plugin factory
@@ -166,11 +139,27 @@ func NewHTTPChainSinkPlugin(
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		input:      core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
 		done:       make(chan struct{}),
 		logger:     logger,
 		reqTimeout: time.Duration(opts.RequestTimeoutMS) * time.Millisecond,
-		enc:        chain.NewEncoder(),
+	}
+	t.sender = &sink.Sender{
+		Component:   "http_chain_sink",
+		Target:      t.url,
+		Node:        node,
+		ID:          id,
+		Input:       core.NewQueue[core.TransportEvent](int(opts.BufferSize)),
+		Logger:      logger,
+		Send:        t.post,
+		Delivered:   func() { proxy.UpdateActivity(t.session.ID) },
+		MaxCount:    opts.MaxBatchCount,
+		MaxBytes:    opts.MaxBatchBytes,
+		Interval:    time.Duration(opts.FlushIntervalMS) * time.Millisecond,
+		Timeout:     t.reqTimeout,
+		BackoffMin:  time.Duration(opts.BackoffMinMS) * time.Millisecond,
+		BackoffMax:  time.Duration(opts.BackoffMaxMS) * time.Millisecond,
+		Waits:       opts.OnFull == "wait",
+		WaitTimeout: time.Duration(opts.WaitTimeoutMS) * time.Millisecond,
 	}
 
 	t.session = proxy.CreateSession(
@@ -213,14 +202,13 @@ func (t *HTTPChainSink) Capabilities() []core.Capability {
 
 // Input returns the queue transport events are offered to
 func (t *HTTPChainSink) Input() *core.Queue[core.TransportEvent] {
-	return t.input
+	return t.sender.Input
 }
 
-// Start launches the batching loop; downstream availability is not required
+// Start launches the sender; downstream availability is not required
 func (t *HTTPChainSink) Start(ctx context.Context) error {
 	t.startTime = time.Now()
-	t.wg.Add(1)
-	go t.runLoop(ctx)
+	t.wg.Go(func() { t.sender.Run(ctx, t.done) })
 
 	t.logger.Info("msg", "HTTP chain sink started",
 		"component", "http_chain_sink",
@@ -230,7 +218,7 @@ func (t *HTTPChainSink) Start(ctx context.Context) error {
 }
 
 // Stop delivers what is queued and batched within sink.FlushBound, then ends
-// the loop
+// the sender
 func (t *HTTPChainSink) Stop() {
 	t.logger.Info("msg", "Stopping HTTP chain sink",
 		"component", "http_chain_sink",
@@ -244,224 +232,42 @@ func (t *HTTPChainSink) Stop() {
 		t.proxy.RemoveSession(t.session.ID)
 	}
 
+	processed, _ := t.sender.Processed()
 	t.logger.Info("msg", "HTTP chain sink stopped",
 		"component", "http_chain_sink",
 		"instance_id", t.id,
-		"total_processed", t.totalProcessed.Load())
+		"total_processed", processed)
 }
 
 // GetStats returns sink statistics
 func (t *HTTPChainSink) GetStats() sink.SinkStats {
-	lastProc := t.lastProcessed.Load()
 	details := map[string]any{
-		"target":          t.url,
-		"node":            t.node,
-		"tls":             t.tlsEnabled,
-		"batches_sent":    t.batchesSent.Load(),
-		"request_errors":  t.requestErrors.Load(),
-		"dropped_batches": t.droppedBatches.Load(),
-		"synthesized":     t.synthesized.Load(),
-		"oversized":       t.oversized.Load(),
+		"target": t.url,
+		"node":   t.node,
+		"tls":    t.tlsEnabled,
 	}
+	maps.Copy(details, t.sender.Stats())
 	maps.Copy(details, t.auth.Stats())
 
+	processed, last := t.sender.Processed()
 	return sink.SinkStats{
 		ID:             t.id,
 		Type:           "http_chain",
-		TotalProcessed: t.totalProcessed.Load(),
+		TotalProcessed: processed,
 		StartTime:      t.startTime,
-		LastProcessed:  lastProc,
+		LastProcessed:  last,
 		Details:        details,
 	}
 }
 
-// runLoop batches events and flushes on size or interval
-func (t *HTTPChainSink) runLoop(ctx context.Context) {
-	defer t.wg.Done()
-
-	// Stop leaves sink.FlushBound to deliver the queue and the batch, so a
-	// finite input arrives whole; a request or backoff in flight then ends,
-	// and every later flush drops its batch at once
-	ctx, cancel := sink.FlushContext(ctx, t.done, t.reqTimeout)
-	defer cancel()
-
-	ticker := time.NewTicker(time.Duration(t.config.FlushIntervalMS) * time.Millisecond)
-	defer ticker.Stop()
-
-	var events []core.TransportEvent
-	take := func() bool {
-		events = sink.Take(t.input, events)
-		for _, event := range events {
-			if t.append(event) {
-				t.flush(ctx)
-			}
-		}
-		if t.urgent { // its peer waits on no fuller batch
-			t.flush(ctx)
-		}
-		return len(events) > 0
+// post sends one NDJSON batch, within the request timeout and no later than
+// until when it is set: the sender's Send
+func (t *HTTPChainSink) post(ctx context.Context, body []byte, until time.Time) (transient bool, err error) {
+	deadline := time.Now().Add(t.reqTimeout)
+	if !until.IsZero() && until.Before(deadline) {
+		deadline = until
 	}
-	for {
-		select {
-		case <-ticker.C:
-			if t.batchCount > 0 {
-				t.flush(ctx)
-			}
-		case <-t.input.Ready():
-			take()
-		case <-t.done:
-			for take() {
-			}
-			if t.batchCount > 0 {
-				t.flush(ctx)
-			}
-			return
-		}
-	}
-}
-
-// append serializes one event into the pending batch; true once it is full. An
-// entry no source would take is left out, however often it came again.
-func (t *HTTPChainSink) append(event core.TransportEvent) bool {
-	receipt := event.Entry.Receipt
-	if receipt.Lost() {
-		receipt.Settle(1, false) // it comes again with the rest of its batch
-		return false
-	}
-	entry, synthesized := chain.EntryFromEvent(event, t.node, t.id)
-	if synthesized {
-		t.synthesized.Add(1)
-	}
-	batch, err := t.enc.Append(t.batch, entry)
-	if err != nil {
-		if errors.Is(err, chain.ErrEntryTooLong) {
-			t.oversized.Add(1)
-		} else {
-			t.logger.Error("msg", "Failed to marshal chain entry",
-				"component", "http_chain_sink",
-				"error", err)
-		}
-		receipt.Settle(1, true)
-		return false
-	}
-	t.batch = batch
-	t.batchCount++
-	if receipt != nil {
-		if last := len(t.shares) - 1; last >= 0 && t.shares[last].receipt == receipt {
-			t.shares[last].n++
-		} else {
-			t.shares = append(t.shares, share{receipt, 1})
-		}
-		t.urgent = t.urgent || receipt.Urgent
-	}
-	return t.batchCount >= t.config.MaxBatchCount || int64(len(t.batch)) >= t.config.MaxBatchBytes
-}
-
-// flush delivers the pending batch, retrying with backoff until shutdown ends
-// it. A permanent refusal drops the entries nobody asks after; those of a source
-// that can wait are held and tried again, and a peer waiting for the answer is
-// told at the first failure, to send them again itself.
-func (t *HTTPChainSink) flush(ctx context.Context) {
-	body := bytes.Clone(t.batch)
-	count, unasked, shares := t.batchCount, t.batchCount, t.shares
-	for _, s := range shares {
-		unasked -= int64(s.n)
-	}
-	t.batch, t.batchCount, t.shares, t.urgent = t.batch[:0], 0, nil, false
-
-	failures, relogin := 0, false
-	for {
-		if failures > 0 && !relogin && !t.waitBackoff(ctx, failures) {
-			break
-		}
-		transient, err := t.post(ctx, body)
-		if err == nil {
-			t.batchesSent.Add(1)
-			t.totalProcessed.Add(uint64(count))
-			t.lastProcessed.Store(time.Now())
-			t.proxy.UpdateActivity(t.session.ID)
-			settle(shares, true)
-			return
-		}
-		t.requestErrors.Add(1)
-		// The backoff is for a peer that does not answer: this one asks for a
-		// login, and gets the batch with it, once
-		if relogin = errors.Is(err, errToken) && !relogin && ctx.Err() == nil; relogin {
-			t.logger.Info("msg", "Chain login no longer valid, logging in again",
-				"component", "http_chain_sink",
-				"target", t.url,
-				"error", err)
-			continue
-		}
-		switch shares = tell(shares); {
-		case len(shares) > 0: // held
-		case unasked == 0:
-			t.logger.Warn("msg", "Chain batch not delivered, left to its senders",
-				"component", "http_chain_sink",
-				"target", t.url,
-				"entries", count,
-				"error", err)
-			return
-		case !transient:
-			t.droppedBatches.Add(1)
-			t.logger.Error("msg", "Chain batch rejected, dropping",
-				"component", "http_chain_sink",
-				"target", t.url,
-				"entries", unasked,
-				"error", err)
-			return
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		failures++
-		say, msg := t.logger.Warn, "Chain batch delivery failed"
-		if !transient {
-			say, msg = t.logger.Error, "Chain batch rejected, held and tried again"
-		}
-		say("msg", msg,
-			"component", "http_chain_sink",
-			"target", t.url,
-			"attempt", failures,
-			"error", err)
-	}
-	settle(shares, false)
-	if unasked == 0 {
-		t.logger.Info("msg", "Chain batch undelivered on shutdown, its source keeps it",
-			"component", "http_chain_sink",
-			"target", t.url,
-			"entries", count)
-		return
-	}
-	t.droppedBatches.Add(1)
-	t.logger.Warn("msg", "Chain batch dropped on shutdown",
-		"component", "http_chain_sink",
-		"target", t.url,
-		"entries", unasked)
-}
-
-func settle(shares []share, delivered bool) {
-	for _, s := range shares {
-		s.receipt.Settle(s.n, delivered)
-	}
-}
-
-// tell settles as lost the shares whose peer waits, and returns the others
-func tell(shares []share) []share {
-	held := shares[:0]
-	for _, s := range shares {
-		if s.receipt.Urgent {
-			s.receipt.Settle(s.n, false)
-		} else {
-			held = append(held, s)
-		}
-	}
-	return held
-}
-
-// post sends one NDJSON batch; transient=true marks retryable failures
-func (t *HTTPChainSink) post(ctx context.Context, body []byte) (transient bool, err error) {
-	reqCtx, cancel := context.WithTimeout(ctx, t.reqTimeout)
+	reqCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, t.url, bytes.NewReader(body))
@@ -480,7 +286,7 @@ func (t *HTTPChainSink) post(ctx context.Context, body []byte) (transient bool, 
 	resp, err := t.client.Do(req)
 	if err != nil {
 		if t.auth.Invalidate(0, err) { // another server certificate
-			err = fmt.Errorf("%w: %w", errToken, err)
+			err = fmt.Errorf("%w: %w", sink.ErrLogin, err)
 		}
 		return true, err
 	}
@@ -488,31 +294,9 @@ func (t *HTTPChainSink) post(ctx context.Context, body []byte) (transient bool, 
 	// Drain for connection reuse, bounded so a hostile peer cannot stream forever
 	io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseDrain))
 
-	switch {
-	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		return false, nil
-	case t.auth.Invalidate(resp.StatusCode, nil):
+	if t.auth.Invalidate(resp.StatusCode, nil) {
 		// Token expired or the source reloaded; the retry logs in again
-		return true, fmt.Errorf("%w: status %s", errToken, resp.Status)
-	case resp.StatusCode == http.StatusRequestTimeout,
-		resp.StatusCode == http.StatusTooManyRequests,
-		resp.StatusCode >= 500:
-		return true, fmt.Errorf("status %s", resp.Status)
-	default:
-		return false, fmt.Errorf("status %s", resp.Status)
+		return true, fmt.Errorf("%w: status %s", sink.ErrLogin, resp.Status)
 	}
-}
-
-// waitBackoff sleeps for the computed delay, interruptible by shutdown
-func (t *HTTPChainSink) waitBackoff(ctx context.Context, failures int) bool {
-	minD := time.Duration(t.config.BackoffMinMS) * time.Millisecond
-	maxD := time.Duration(t.config.BackoffMaxMS) * time.Millisecond
-	timer := time.NewTimer(chain.BackoffDelay(minD, maxD, failures))
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	return chain.Outcome(resp.StatusCode, http.StatusText(resp.StatusCode))
 }

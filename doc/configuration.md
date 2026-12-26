@@ -232,7 +232,9 @@ pipelines[0].plugin_sinks[http].config: unknown key "tls.enabeld"
 - Pipelines: at least one; names set and unique; a source and a sink each;
   ids unique among a pipeline's sources and among its sinks; one `console`
   source in the whole configuration; no two writers of one file, be they `file`
-  sinks, lw's own log or `file` sources with one `position_file`.
+  sinks, lw's own log or `file` sources with one `position_file`; where a
+  chain source confirms, the `file` or chain sink it waits for: the
+  pipeline's one, or the one `confirm_sink` names.
 - Plugin options are decoded in full: unknown keys at any depth, kinds,
   required keys, enums, ranges, paths, and the `tls`, `auth` and `acl` rules
   of the plugin's side; a `tls` table's rules only when it is `enabled`, and

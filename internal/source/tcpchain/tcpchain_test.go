@@ -1,8 +1,11 @@
 package tcpchain
 
 import (
+	"bufio"
 	"context"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -11,8 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lixenwraith/logwisp/internal/chain"
 	"github.com/lixenwraith/logwisp/internal/session"
-	"github.com/lixenwraith/logwisp/internal/testutil"
 
 	"github.com/lixenwraith/log"
 )
@@ -67,10 +70,11 @@ func TestBurstIsAdmittedUpToMaxConnections(t *testing.T) {
 	}
 }
 
-// A full pipeline stalls the link instead of dropping its entries: TCP
-// carries the wait back to the sink, and each arrives once there is room.
-// What one read gave is queued whole, so the queue fills with the first.
-func TestAFullPipelineStallsTheLink(t *testing.T) {
+// A frame is answered as its batch fares, in the HTTP mapping's statuses: taken
+// whole, with how many entries; refused whole while the pipeline has no room;
+// one over max_body_bytes refused for good, which ends the link, its body
+// unread. A hello of the line stream's version gets no link.
+func TestAFrameIsAnsweredAsItsBatchFares(t *testing.T) {
 	probe, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +85,7 @@ func TestAFullPipelineStallsTheLink(t *testing.T) {
 	p, _ := strconv.ParseInt(port, 10, 64)
 	manager := session.NewManager(time.Hour)
 	t.Cleanup(manager.Stop)
-	created, err := NewTCPChainSourcePlugin("in", map[string]any{"host": "127.0.0.1", "port": p, "buffer_size": int64(1)},
+	created, err := NewTCPChainSourcePlugin("in", map[string]any{"host": "127.0.0.1", "port": p, "buffer_size": int64(4), "max_body_bytes": int64(200)},
 		log.NewLogger(), session.NewProxy(manager, "in"))
 	if err != nil {
 		t.Fatal(err)
@@ -92,25 +96,52 @@ func TestAFullPipelineStallsTheLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(src.Stop)
-	conn, err := net.Dial("tcp4", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.Write([]byte(`{"logwisp":1,"node":"edge"}` + "\n" + strings.Repeat(`{"msg":"m"}`+"\n", 3)))
-	time.Sleep(200 * time.Millisecond)
-	conn.Write([]byte(strings.Repeat(`{"msg":"m"}`+"\n", 3)))
-	time.Sleep(200 * time.Millisecond)
-	if n := src.droppedEntries.Load(); n != 0 || entries.Len() != 3 {
-		t.Fatalf("a full queue: %d dropped, %d queued", n, entries.Len())
-	}
-	arrived := testutil.Each(t, entries)
-	for i := range 6 {
-		select {
-		case <-arrived:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("entry %d did not arrive once there was room", i)
+	dial := func(hello string) (net.Conn, *bufio.Reader) {
+		conn, err := net.Dial("tcp4", addr)
+		if err != nil {
+			t.Fatal(err)
 		}
+		t.Cleanup(func() { conn.Close() })
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		conn.Write([]byte(hello + "\n"))
+		return conn, bufio.NewReader(conn)
+	}
+	conn, r := dial(`{"logwisp":2,"node":"edge"}`)
+	// send writes a frame of n lines, or a head alone that declares so many bytes
+	send := func(n int, declared int64) (answer chain.Answer) {
+		t.Helper()
+		body := strings.Repeat(`{"msg":"m"}`+"\n", n)
+		if n > 0 {
+			declared = int64(len(body))
+		}
+		conn.Write(append(chain.AppendLine(nil, chain.Frame{Bytes: declared}), body...))
+		if err := chain.ReadLine(r, &answer); err != nil {
+			t.Fatalf("no answer to a frame of %d lines: %v", n, err)
+		}
+		return answer
+	}
+	if a := send(3, 0); a.Status != http.StatusNoContent || a.Accepted != 3 || entries.Len() != 3 {
+		t.Fatalf("a first frame: %+v, %d queued", a, entries.Len())
+	}
+	if a := send(2, 0); a.Status != http.StatusServiceUnavailable || entries.Len() != 3 {
+		t.Fatalf("a frame with no room: %+v, %d queued", a, entries.Len())
+	}
+	entries.Take(nil, 1)
+	if a := send(2, 0); a.Status != http.StatusNoContent || entries.Len() != 4 {
+		t.Fatalf("once there is room: %+v, %d queued", a, entries.Len())
+	}
+	if a := send(0, 201); a.Status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("a frame over max_body_bytes: %+v", a)
+	}
+	if _, err := r.ReadByte(); err != io.EOF {
+		t.Fatalf("the link stands after a frame whose body was not read: %v", err)
+	}
+	_, old := dial(`{"logwisp":1,"node":"edge"}` + "\n" + `{"msg":"m"}`)
+	if _, err := old.ReadByte(); err != io.EOF || entries.Len() != 4 {
+		t.Fatalf("a line stream's hello: %v, %d queued", err, entries.Len())
+	}
+	if n := src.rejectedBatches.Load(); n != 2 {
+		t.Fatalf("%d batches counted as refused, want 2", n)
 	}
 }
 

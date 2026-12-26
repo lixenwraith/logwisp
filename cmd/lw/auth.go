@@ -20,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/lixenwraith/logwisp/internal/authz"
+	"github.com/lixenwraith/logwisp/internal/chain"
 	"github.com/lixenwraith/logwisp/internal/config"
 	"github.com/lixenwraith/logwisp/internal/core"
 	"github.com/lixenwraith/logwisp/internal/logline"
@@ -234,7 +235,7 @@ func defineStream(fs *flag.FlagSet) func(stdout, stderr io.Writer) error {
 		if err == nil {
 			defer conn.Close()
 			var r io.Reader
-			if r, err = policy.Greet(ctx, conn, ""); err == nil {
+			if r, err = policy.Greet(ctx, conn, "", chain.ProtocolVersion); err == nil {
 				defer context.AfterFunc(ctx, func() { conn.Close() })()
 				if err = copyStream(stdout, r); err == nil {
 					err = errors.New("stream closed by server")

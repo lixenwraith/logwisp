@@ -213,21 +213,22 @@ and the composer's JSON: `max_size_mb = "5"` loads there and is refused as
 `interval_ms = "1000"`. Closes with a file's plugin options taking their TOML
 type alone, specs and JSON converting as now; the choice is whether to.
 
-## Chaining
+## Sources
 
-### Acknowledge entries on `tcp_chain`
+### Cap what a file source reads again from the start
 
 - Priority: P2
-- Status: to review
-- Affected files: `internal/chain/proto.go`,
-  `internal/sink/tcpchain/tcpchain.go`, `internal/source/tcpchain/tcpchain.go`
+- Status: backlog
+- Affected files: `internal/config/config.go`, `internal/source/file/file.go`,
+  `internal/source/file/file_watcher.go`
 
-The protocol has no answer, so what is in flight when a link breaks is lost, and
-a `file` source's place moves once the sink's queue has an entry. An optional
-field in the `Hello`, answered by the source, would have it write back how many
-lines its pipeline's sinks have, and the sink keep those not yet counted, to send
-them first on the next link. Closes with both plugins on `core.Receipt` as the
-`http_chain` ones are, and `test/delivery-test.sh` run over both transports.
+A `file` source with `from = "start"` and no `position_file` reads its files
+whole at every start and reload, and a chain sink sends them again: lw warns
+of it at start and caps nothing. What a late receiver gets is bounded by its
+sender's queue; this read is not. Closes with an option that bounds how much
+of a file already there is read at a start, shaped to match lixen.com's
+requirement, where a whole copy heals a gap; its unit and default are chosen
+then.
 
 ## Performance
 

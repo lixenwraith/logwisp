@@ -27,8 +27,12 @@ type Source interface {
 
 // Asker is a source whose peer can wait for what became of the entries it sent
 type Asker interface {
+	// Confirms is whether the source is set to have it wait, and for which sink
+	// by its id, "" where the pipeline has one
+	Confirms() (sink string, confirms bool)
+
 	// Ask has the entries carry receipts: the pipeline calls it before Start
-	// when one of its sinks can say (core.CapConfirm)
+	// where that sink can say (core.CapConfirm)
 	Ask()
 }
 

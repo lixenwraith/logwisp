@@ -160,7 +160,7 @@ func (f *fixture) connect(t *testing.T, listener *Policy, serverTLS *tls.Config,
 	if err := client.Handshake(); err != nil {
 		t.Fatal(err)
 	}
-	r, err := dialer.Greet(t.Context(), client, "declared-node")
+	r, err := dialer.Greet(t.Context(), client, "declared-node", chain.StreamVersion)
 	if err != nil || dialer == nil || dialer.dialer == nil {
 		cc.Close() // a dialer that does not read must not block the server's answer
 	}
@@ -256,7 +256,7 @@ func TestGreetEndsWithContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := f.dialer(t, "edge-01", "edge-01-secret").Greet(ctx, client, ""); err == nil {
+	if _, err := f.dialer(t, "edge-01", "edge-01-secret").Greet(ctx, client, "", chain.StreamVersion); err == nil {
 		t.Fatal("Greet succeeded against a silent server")
 	}
 	if d := time.Since(start); d > 2*time.Second {
@@ -287,7 +287,7 @@ func TestAbandonedExchangeReleasesItsSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	scram, _ := json.Marshal(first)
-	hello, _ := chain.EncodeHello(chain.Hello{Scram: scram})
+	hello, _ := chain.EncodeHello(chain.Hello{LogWisp: chain.ProtocolVersion, Scram: scram}) // a login alone, as a tcp sink's client sends
 	client.Write(hello)
 	step, err := readStep(bufio.NewReader(client))
 	if err != nil || step.Challenge == nil {

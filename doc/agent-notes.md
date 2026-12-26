@@ -83,3 +83,19 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   files are checked once open; whether a file is a copy is asked before whether its
   original was emptied, so that a cut between the two shows; and two archives can
   have one file time, as the clock of a loaded VM stands still for some ms.
+- What a chain does in an outage shows with three lw on loopback: an edge, a relay
+  and a next hop that is down, answers late (a stand-in that sleeps before its
+  204) or refuses for good (`max_body_bytes` under the batch). How often the
+  relay's file holds a line tells a flood, and whether the lines written after
+  arrive a wedge: both passed every unit test.
+- A sender that measures an `http_chain` source waits for each answer and sends a
+  `503` again, as the sink does: one that posts on measures the refusals. Builds
+  alternate, as a run's rate moves by a tenth on a shared machine.
+- A link that only writes cannot tell a receiver that hangs from one that reads:
+  the kernel takes what is written until its buffers fill. Stop the receiver
+  (`kill -STOP`), write for some seconds, then kill it: what arrives after shows
+  whether the sender held what nobody answered for.
+- A sender that waits for an answer runs in turns with its receiver, and loses
+  the half it gained by encoding while the other decodes. Building the next
+  batch while the last is on its way gave a seventh back; a batch of 256 where
+  it was 100 gave a third more.

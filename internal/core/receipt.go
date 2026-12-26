@@ -3,6 +3,7 @@ package core
 import (
 	"iter"
 	"sync/atomic"
+	"time"
 )
 
 // Receipt tells a source what became of a batch it published. The entries carry
@@ -16,10 +17,10 @@ type Receipt struct {
 	run  *Run
 	done func(delivered bool)
 
-	// Urgent is set where a peer waits for the answer: a sink then sends without
-	// waiting for more, and says lost where it would hold an entry until it can
-	// deliver it, as it does for a source that can wait
-	Urgent bool
+	// Until is when a peer stops waiting for the answer, zero where the source
+	// can read its input again: a sink sends such a batch at once and says lost
+	// at a first failure, where it holds the others' until it can deliver them
+	Until time.Time
 }
 
 // Run is a row of receipts whose entries are to arrive in their order. Once a
@@ -57,21 +58,36 @@ func (r *Receipt) Settle(n int, delivered bool) {
 	}
 }
 
+// Gate answers for n of r's entries on their way to one sink: of r's run, and
+// waited for as long. Whoever made it hears what became of them, and settles r.
+func (r *Receipt) Gate(n int, done func(delivered bool)) *Receipt {
+	g := NewReceipt(r.run, n, done)
+	g.Until = r.Until
+	return g
+}
+
 // GiveUp is the source's: it waits no longer, and will send the batch again
 func (r *Receipt) GiveUp() { r.run.broken.Store(true) }
+
+// Urgent reports whether a peer waits for the answer
+func (r *Receipt) Urgent() bool { return r != nil && !r.Until.IsZero() }
 
 // Lost reports that the entries are to be delivered no more, as they, or some
 // before them in their run, come again
 func (r *Receipt) Lost() bool { return r != nil && r.run.broken.Load() }
 
 // Share has the events' receipts answer for each of the sinks that dispatch
-// offers them to, and reports whether any event carries one
-func Share(events []TransportEvent, sinks int) (asked bool) {
+// offers them to, and reports whether any event carries one, and when the
+// first of the peers that wait for theirs stops waiting, zero where none does
+func Share(events []TransportEvent, sinks int) (asked bool, until time.Time) {
 	for r, n := range runs(events) {
 		asked = asked || r != nil
+		if r.Urgent() && (until.IsZero() || r.Until.Before(until)) {
+			until = r.Until
+		}
 		r.Add(n * (sinks - 1))
 	}
-	return asked
+	return asked, until
 }
 
 // Settle settles the events' receipts

@@ -16,6 +16,7 @@ import (
 	"github.com/lixenwraith/logwisp/internal/chain"
 	"github.com/lixenwraith/logwisp/internal/core"
 	"github.com/lixenwraith/logwisp/internal/session"
+	"github.com/lixenwraith/logwisp/internal/source"
 
 	"github.com/lixenwraith/log"
 )
@@ -71,7 +72,7 @@ func TestBatchIsPublishedWholeOrNotAtAll(t *testing.T) {
 			}
 		}
 	}
-	if n := src.parseErrors.Load(); n != 1 {
+	if _, _, n := src.recv.Counts(); n != 1 {
 		t.Fatalf("%d parse errors, want 1", n)
 	}
 }
@@ -102,26 +103,41 @@ func TestABatchThePipelineCannotTakeIsRefusedWhole(t *testing.T) {
 		t.Fatalf("a batch with no room: %d, %d queued", code, entries.Len())
 	}
 	entries.Take(nil, 1)
-	if code := post(2); code != http.StatusNoContent || entries.Len() != 4 || src.droppedEntries.Load() != 0 {
-		t.Fatalf("once there is room: %d, %d queued, %d dropped", code, entries.Len(), src.droppedEntries.Load())
+	if _, dropped, _ := src.recv.Counts(); post(2) != http.StatusNoContent || entries.Len() != 4 || dropped != 0 {
+		t.Fatalf("once there is room: %d queued, %d dropped", entries.Len(), dropped)
 	}
 }
 
-// Where a sink of the pipeline can say what became of its entries, a batch gets
-// its 204 once they are all delivered. One of them lost, or none yet when
+// A batch gets its 204 once the pipeline's queue has it. Asked to confirm, once
+// the sink has all of it: one entry lost, or none yet when
 // confirm_timeout_ms is over, it gets 503, and what is left of it is delivered
-// no more: the sink that sent it sends it again. One larger than the queue goes
-// through as that empties.
+// no more, as its sender sends it again. One larger than the queue goes through
+// as that empties, and holds up no batch behind it.
 func TestABatchIsAcknowledgedOnceItsEntriesAre(t *testing.T) {
 	manager := session.NewManager(time.Hour)
 	t.Cleanup(manager.Stop)
-	created, err := NewHTTPChainSourcePlugin("in", map[string]any{"host": "127.0.0.1", "port": int64(1), "buffer_size": int64(4), "confirm_timeout_ms": int64(300)},
-		log.NewLogger(), session.NewProxy(manager, "in"))
-	if err != nil {
-		t.Fatal(err)
+	source := func(options map[string]any) *HTTPChainSource {
+		options["host"], options["port"], options["buffer_size"] = "127.0.0.1", int64(1), int64(4)
+		created, err := NewHTTPChainSourcePlugin("in", options, log.NewLogger(), session.NewProxy(manager, "in"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created.(*HTTPChainSource)
 	}
-	src := created.(*HTTPChainSource)
-	src.Ask()
+	request := func(n int) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(strings.Repeat(`{"msg":"m"}`+"\n", n)))
+		req.Header.Set(chain.HeaderProtocol, strconv.Itoa(chain.ProtocolVersion))
+		return req
+	}
+	plain := source(map[string]any{})
+	queued, rec := plain.Subscribe(), httptest.NewRecorder()
+	plain.handleIngest(rec, request(3))
+	if got, _ := queued.Take(nil, 0); rec.Code != http.StatusNoContent || len(got) != 3 || got[0].Receipt != nil {
+		t.Fatalf("without confirm: %d, %d entries queued that nobody settled", rec.Code, len(got))
+	}
+
+	src := source(map[string]any{"confirm": true, "confirm_timeout_ms": int64(300)})
+	src.Ask() // as the pipeline does once the sink it waits for can say
 	queues := []*core.Queue[core.LogEntry]{src.Subscribe(), src.Subscribe()}
 	// post sends n entries and settles each queue's as they come: as lost from the
 	// one lose on, and not at all from the one leave on
@@ -152,10 +168,8 @@ func TestABatchIsAcknowledgedOnceItsEntriesAre(t *testing.T) {
 				}
 			})
 		}
-		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(strings.Repeat(`{"msg":"m"}`+"\n", n)))
-		req.Header.Set(chain.HeaderProtocol, strconv.Itoa(chain.ProtocolVersion))
 		rec := httptest.NewRecorder()
-		src.handleIngest(rec, req)
+		src.handleIngest(rec, request(n))
 		close(answered)
 		wg.Wait()
 		return rec.Code, left
@@ -171,11 +185,29 @@ func TestABatchIsAcknowledgedOnceItsEntriesAre(t *testing.T) {
 		t.Fatalf("one lost: %d", code)
 	}
 	code, left := post(3, all, 3)
-	if code != http.StatusServiceUnavailable || len(left) != 2 || !left[0].Urgent || !left[0].Lost() {
-		t.Fatalf("one of each queue not settled in time: %d, %d left, a peer waits %v, given up %v", code, len(left), left[0].Urgent, left[0].Lost())
+	if code != http.StatusServiceUnavailable || len(left) != 2 || !left[0].Urgent() || !left[0].Lost() {
+		t.Fatalf("one of each queue not settled in time: %d, %d left, a peer waits %v, given up %v", code, len(left), left[0].Urgent(), left[0].Lost())
 	}
-	if n := src.rejectedRequests.Load(); n != 2 {
-		t.Fatalf("%d batches counted as refused, want 2", n)
+	// Nobody takes: the large batch waits for room, and the next is refused meanwhile
+	large := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		src.handleIngest(rec, request(2*core.BatchEntries))
+		large <- rec.Code
+	}()
+	for deadline := time.Now().Add(5 * time.Second); queues[0].Len() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	rec = httptest.NewRecorder()
+	src.handleIngest(rec, request(1))
+	if rec.Code != http.StatusServiceUnavailable || len(large) != 0 {
+		t.Fatalf("a batch behind a large one that waits: %d, the large one answered first: %v", rec.Code, len(large) != 0)
+	}
+	if code := <-large; code != http.StatusServiceUnavailable {
+		t.Fatalf("a large batch nobody takes: %d", code)
+	}
+	if n := src.rejectedRequests.Load(); n != 4 {
+		t.Fatalf("%d batches counted as refused, want 4", n)
 	}
 }
 
@@ -214,8 +246,8 @@ func TestBodiesInFlightAreBoundedTogether(t *testing.T) {
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	finish, held := make(chan struct{}), make(chan int, bodiesInFlight)
-	for range bodiesInFlight {
+	finish, held := make(chan struct{}), make(chan int, source.BodiesInFlight)
+	for range source.BodiesInFlight {
 		go func() {
 			body, w := io.Pipe()
 			go func() {
@@ -227,21 +259,21 @@ func TestBodiesInFlightAreBoundedTogether(t *testing.T) {
 			held <- post(body)
 		}()
 	}
-	for deadline := time.Now().Add(5 * time.Second); src.inFlight.Load() < bodiesInFlight*int64(len(line)-1); {
+	for deadline := time.Now().Add(5 * time.Second); src.recv.Held() < source.BodiesInFlight*int64(len(line)-1); {
 		if time.Sleep(time.Millisecond); time.Now().After(deadline) {
-			t.Fatalf("%d bytes in flight, want the %d held", src.inFlight.Load(), bodiesInFlight*(len(line)-1))
+			t.Fatalf("%d bytes in flight, want the %d held", src.recv.Held(), source.BodiesInFlight*(len(line)-1))
 		}
 	}
 	if status := post(bytes.NewReader(line)); status != http.StatusServiceUnavailable {
 		t.Fatalf("a batch past the bound got %d, want 503", status)
 	}
 	close(finish)
-	for range bodiesInFlight {
+	for range source.BodiesInFlight {
 		if status := <-held; status != http.StatusNoContent {
 			t.Fatalf("a batch within the bound got %d, want 204", status)
 		}
 	}
-	if n := src.inFlight.Load(); n != 0 {
+	if n := src.recv.Held(); n != 0 {
 		t.Fatalf("%d bytes still counted in flight", n)
 	}
 }

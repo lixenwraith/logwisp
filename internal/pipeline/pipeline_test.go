@@ -37,9 +37,15 @@ type finiteSource struct {
 	feed  chan string
 	subs  []*core.Queue[core.LogEntry]
 	begun atomic.Bool // taken by Start, or by a Stop before it
+
+	confirm bool // as a chain source's settings
+	sink    string
+	asked   bool
 }
 
 func (s *finiteSource) Capabilities() []core.Capability { return nil }
+func (s *finiteSource) Confirms() (string, bool)        { return s.sink, s.confirm }
+func (s *finiteSource) Ask()                            { s.asked = true }
 func (s *finiteSource) Subscribe() *core.Queue[core.LogEntry] {
 	q := core.NewQueue[core.LogEntry](1)
 	s.subs = append(s.subs, q)
@@ -130,7 +136,12 @@ type fullSink struct {
 	in *core.Queue[core.TransportEvent]
 }
 
-func (s *fullSink) Capabilities() []core.Capability         { return nil }
+func (s *fullSink) Capabilities() []core.Capability { return nil }
+
+// saysSink is a fullSink that says what became of its events
+type saysSink struct{ fullSink }
+
+func (s *saysSink) Capabilities() []core.Capability         { return []core.Capability{core.CapConfirm} }
 func (s *fullSink) Input() *core.Queue[core.TransportEvent] { return s.in }
 func (s *fullSink) Start(context.Context) error             { return nil }
 func (s *fullSink) Stop()                                   {}
@@ -146,7 +157,9 @@ func init() {
 		hold, _ := cfg["hold"].(chan struct{})
 		feed, _ := cfg["feed"].(chan string)
 		fail, _ := cfg["fail"].(bool)
-		return &finiteSource{id: id, n: n, fail: fail, hold: hold, feed: feed}, nil
+		confirm, _ := cfg["confirm"].(bool)
+		sink, _ := cfg["confirm_sink"].(string)
+		return &finiteSource{id: id, n: n, fail: fail, hold: hold, feed: feed, confirm: confirm, sink: sink}, nil
 	})
 	for _, typ := range []string{"null", "tcp_chain"} {
 		plugin.RegisterSink(typ, func(id string, _ map[string]any, _ *log.Logger, _ *session.Proxy) (sink.Sink, error) {
@@ -535,7 +548,7 @@ func TestReleasedDispatchStillFillsASinkWithRoom(t *testing.T) {
 	p := &Pipeline{halt: make(chan struct{}), outlets: []*outlet{{sink: room, backpressure: true}, {sink: full, backpressure: true, logger: log.NewLogger()}}}
 	close(p.halt)
 	for range n {
-		p.dispatch([]core.TransportEvent{{}})
+		p.dispatch([]core.TransportEvent{{}}, nil)
 	}
 	if room.in.Len() != n || p.outlets[0].dropped.Load() != 0 || p.outlets[1].dropped.Load() != n {
 		t.Fatalf("a sink with room took %d of %d, dropped %d; a full one dropped %d",
@@ -545,17 +558,18 @@ func TestReleasedDispatchStillFillsASinkWithRoom(t *testing.T) {
 
 // What becomes of an entry whose source asks is told for every sink: left out by
 // a filter it is done with, a sink that can say settles it, another has it at
-// the hand-over. A full sink of either kind is waited for, none is dropped, and
-// what a stop cuts off is lost.
+// the hand-over. A full sink drops it, counted, and that is the end of it too;
+// one that asks to be waited for is, unless it lets the pipeline go on, and
+// what a stop cuts off there is lost.
 func TestASourceIsToldWhatBecameOfItsEntries(t *testing.T) {
-	says, plain := &slowSink{in: queue(1)}, &fullSink{in: queue(2)}
+	says, plain, waits := &fullSink{in: queue(1)}, &fullSink{in: queue(2)}, &slowSink{in: queue(5)}
 	cfg := &config.FlowConfig{Filters: []config.FilterConfig{{Type: "exclude", Patterns: []string{"^noise$"}}}}
 	f, err := flow.NewFlow(cfg, log.NewLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Pipeline{Config: &config.PipelineConfig{}, halt: make(chan struct{}),
-		outlets: []*outlet{{sink: says, confirms: true}, {sink: plain}}}
+	p := &Pipeline{Config: &config.PipelineConfig{}, halt: make(chan struct{}), outlets: []*outlet{
+		{sink: says, confirms: true, logger: log.NewLogger()}, {sink: plain, logger: log.NewLogger()}, {sink: waits, backpressure: true, logger: log.NewLogger()}}}
 	p.flow.Store(f)
 	q := core.NewQueue[core.LogEntry](10)
 	answers := make(chan string, 10)
@@ -598,19 +612,136 @@ func TestASourceIsToldWhatBecameOfItsEntries(t *testing.T) {
 	core.Settle(got[2:], true)
 	want("c true")
 	want("d true")
-	// Both sinks full: what comes next waits, and is lost once the stop ends that
+	// The two that do not wait are full: they drop what comes, which nobody sends again
 	says.in.Put(nil, core.TransportEvent{})
+	publish("dropped")
+	want("dropped true")
+	// The one that waits is full too now. While it lets the pipeline go on it
+	// drops as they do; holding it again, what comes waits, and is lost at the stop
+	waits.in.Hold(false)
+	publish("let go")
+	want("let go true")
+	waits.in.Hold(true)
 	publish("cut")
 	time.Sleep(20 * time.Millisecond)
 	if len(answers) != 0 {
-		t.Fatalf("answered %q at a full sink", <-answers)
+		t.Fatalf("answered %q at a full sink that waits", <-answers)
 	}
 	close(p.halt)
 	q.Close()
 	<-ended
 	want("cut false")
-	if a, b := p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load(); a+b != 0 {
-		t.Fatalf("%d and %d entries counted as dropped", a, b)
+	if a, b, c := p.outlets[0].dropped.Load(), p.outlets[1].dropped.Load(), p.outlets[2].dropped.Load(); a != 3 || b != 3 || c != 1 {
+		t.Fatalf("%d, %d and %d entries counted as dropped, want 3, 3 and 1", a, b, c)
+	}
+}
+
+// Where a peer waits for the answer, its batch goes first to the sink that
+// says, which is waited for as long as the peer waits. The sink's siblings get
+// the batch once it has it, their own to drop or hold: one it lost, or did not
+// have in time, comes again, and was never theirs.
+func TestSiblingsGetABatchOnceTheSinkThatAnswersHasIt(t *testing.T) {
+	says, plain := &fullSink{in: queue(8)}, &fullSink{in: queue(8)}
+	p := &Pipeline{halt: make(chan struct{}), outlets: []*outlet{{sink: plain, logger: log.NewLogger()}, {sink: says, confirms: true}}}
+	answers := make(chan string, 4)
+	// batch dispatches two entries of a peer that waits so long, and gives what
+	// the sink that says was handed, for the test to settle as that sink would
+	batch := func(name string, wait time.Duration) (gated []core.TransportEvent, returned chan struct{}) {
+		r := core.NewReceipt(new(core.Run), 2, func(delivered bool) { answers <- fmt.Sprint(name, " ", delivered) })
+		r.Until = time.Now().Add(wait)
+		returned = make(chan struct{})
+		go func() {
+			defer close(returned)
+			p.dispatch([]core.TransportEvent{{Entry: core.LogEntry{Message: name, Receipt: r}}, {Entry: core.LogEntry{Message: name, Receipt: r}}}, p.outlets[1])
+		}()
+		for deadline := time.Now().Add(5 * time.Second); len(gated) < 2 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			gated, _ = says.in.Take(gated, 0)
+		}
+		if len(gated) != 2 || plain.in.Len() != 0 || len(answers) != 0 {
+			t.Fatalf("%s: the sink that says has %d entries; before it settled them its sibling has %d, and %d answers came", name, len(gated), plain.in.Len(), len(answers))
+		}
+		return gated, returned
+	}
+	want := func(answer string, siblings int) {
+		t.Helper()
+		select {
+		case got := <-answers:
+			if got != answer {
+				t.Fatalf("answered %q, want %q", got, answer)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no answer, want %q", answer)
+		}
+		got, _ := plain.in.Take(nil, 0)
+		if len(got) != siblings || siblings > 0 && got[0].Entry.Receipt != nil {
+			t.Fatalf("%s: the sibling got %d entries, want %d, with nothing to answer for", answer, len(got), siblings)
+		}
+	}
+	gated, returned := batch("written", time.Minute)
+	core.Settle(gated, true)
+	<-returned
+	want("written true", 2)
+
+	gated, returned = batch("lost", time.Minute)
+	core.Settle(gated[:1], true)
+	core.Settle(gated[1:], false)
+	<-returned
+	want("lost false", 0)
+
+	start := time.Now()
+	gated, returned = batch("late", 100*time.Millisecond)
+	<-returned
+	if waited := time.Since(start); waited < 100*time.Millisecond {
+		t.Fatalf("dispatch came back after %v from a sink a peer waits 100 ms for", waited)
+	}
+	want("late false", 0)
+	core.Settle(gated, true) // written after all: its peer was told, and sends it again
+	if len(answers) != 0 || plain.in.Len() != 0 {
+		t.Fatalf("a batch written late: %d answers more, %d entries to the sibling", len(answers), plain.in.Len())
+	}
+}
+
+// A source is asked to have its batches wait only where it is set to, and for
+// the sink it names or the pipeline's one: one that can say
+func TestASourceConfirmsOnlyWhereSet(t *testing.T) {
+	says, plain := t.Name()+"/says", t.Name()+"/plain"
+	testSinks[says], testSinks[plain] = &saysSink{fullSink{in: queue(1)}}, &fullSink{in: queue(1)}
+	build := func(confirm bool, sink string, sinks ...string) (*Pipeline, error) {
+		cfg := &config.PipelineConfig{Name: t.Name(),
+			PluginSources: []config.PluginSourceConfig{{ID: "src", Type: "random", Config: map[string]any{"confirm": confirm, "confirm_sink": sink}}}}
+		for _, id := range sinks {
+			cfg.PluginSinks = append(cfg.PluginSinks, config.PluginSinkConfig{ID: id, Type: "null"})
+		}
+		return NewPipeline(cfg, log.NewLogger())
+	}
+	for _, c := range []struct {
+		confirm bool
+		sink    string
+		sinks   []string
+		answers string // the sink that does, "" for none, "-" where the pipeline is refused
+	}{
+		{false, "", []string{says}, ""},
+		{true, "", []string{says}, says},
+		{true, says, []string{plain, says}, says},
+		{true, "", []string{plain, says}, "-"},
+		{true, plain, []string{plain, says}, "-"},
+		{true, "other", []string{plain, says}, "-"},
+	} {
+		p, err := build(c.confirm, c.sink, c.sinks...)
+		if (err != nil) != (c.answers == "-") {
+			t.Fatalf("%+v: %v", c, err)
+		}
+		if err != nil {
+			continue
+		}
+		if err := p.Start(); err != nil {
+			t.Fatal(err)
+		}
+		src := p.Sources["src"].(*finiteSource)
+		if got := p.answers["src"]; src.asked != (c.answers != "") || (got == nil) != (c.answers == "") || got != nil && got.id != c.answers {
+			t.Fatalf("%+v: asked %v, the sink that answers %+v", c, src.asked, got)
+		}
+		p.Shutdown()
 	}
 }
 

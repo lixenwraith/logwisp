@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 )
 
 // A receipt answers once, when the last of its entries is settled for the last
@@ -20,8 +21,11 @@ func TestAReceiptAnswersOnceAllItsEntriesAreSettled(t *testing.T) {
 		for range entries {
 			events = append(events, TransportEvent{Entry: LogEntry{Receipt: r}}, TransportEvent{})
 		}
-		if !Share(events, sinks) || Share(events[1:2], sinks) {
-			t.Fatal("which events are asked after is not told")
+		if asked, _ := Share(events[1:2], sinks); asked {
+			t.Fatal("events no source asks after are told as asked after")
+		}
+		if asked, until := Share(events, sinks); !asked || !until.IsZero() {
+			t.Fatalf("asked %v, a peer waiting until %v, of a source that can wait", asked, until)
 		}
 		var settled []int
 		for i := range entries * sinks {
@@ -43,5 +47,16 @@ func TestAReceiptAnswersOnceAllItsEntriesAreSettled(t *testing.T) {
 		if next := NewReceipt(run, 1, nil); next.Lost() != (lose >= 0) {
 			t.Fatalf("losing %d: the receipts after it in the run: lost %v", lose, next.Lost())
 		}
+	}
+	// Of the peers that wait, the first to give up is when a wait for them ends
+	soon, later := time.Now().Add(time.Second), time.Now().Add(time.Minute)
+	var events []TransportEvent
+	for _, until := range []time.Time{later, {}, soon} {
+		r := NewReceipt(new(Run), 1, func(bool) {})
+		r.Until = until
+		events = append(events, TransportEvent{Entry: LogEntry{Receipt: r}})
+	}
+	if _, until := Share(events, 1); !until.Equal(soon) {
+		t.Fatalf("the wait ends at %v, want %v", until, soon)
 	}
 }
