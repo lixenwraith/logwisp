@@ -152,9 +152,17 @@ or opening, reading or creating a log file; print
 and exit 0.
 Otherwise print every key's problem of each setting, flow stage, source,
 sink and pipeline, and the first broken rule between a table's keys, a line
-each named by its key's path, or else the first file that fails to open, and
-exit 1, or 2 when a named configuration file is missing
+each named by its key's path, or else the first plugin that cannot be built,
+and exit 1, or 2 when a named configuration file is missing
 .Pq see Sx EXIT STATUS .
+The certificate, key, CA, credentials and password files that are missing are
+listed apart, every one after its key, and the plugins that need none of them
+are built; they too exit 1.
+.It Fl \-allow\-missing
+With
+.Fl \-check ,
+exit 0 when files are missing and nothing else is wrong, for a configuration
+checked where they are not.
 .It Fl \-dump
 Print the effective configuration, with the options, environment and
 presets resolved into it, as a file

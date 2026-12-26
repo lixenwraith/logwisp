@@ -183,6 +183,7 @@ if (( CURRENT == 2 )) && [[ $PREFIX != -* ]]; then
 	return
 fi
 _arguments -S \
+	'--allow-missing' \
 	'--auto_reload' \
 	'(-t --check)'{-t,--check} \
 	'--color' \

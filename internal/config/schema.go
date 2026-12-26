@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math"
 	"os"
@@ -321,6 +322,31 @@ func expandPaths(v reflect.Value) {
 			f.SetString(ExpandHome(f.String()))
 		}
 	}
+}
+
+// Missing names the files that a plugin's options have it read and that are not
+// there, each after its key. Its Check lets no option name one it does not read;
+// lw makes the position_file, and a device is no file to come.
+func Missing(role, typ string, m map[string]any) []string {
+	v, err := decode(role, typ, m)
+	if err != nil {
+		return nil
+	}
+	return missing(reflect.ValueOf(v).Elem(), "")
+}
+
+func missing(v reflect.Value, prefix string) (out []string) {
+	for _, o := range options(v.Type()) {
+		switch f := v.Field(o.index); {
+		case f.Kind() == reflect.Pointer && !f.IsNil() && f.Elem().Kind() == reflect.Struct:
+			out = append(out, missing(f.Elem(), prefix+o.Name+".")...)
+		case o.Hint == "file" && o.Name != "position_file" && f.String() != "" && !strings.HasPrefix(f.String(), "/dev/"):
+			if _, err := os.Stat(f.String()); errors.Is(err, fs.ErrNotExist) {
+				out = append(out, prefix+o.Name+": "+f.String())
+			}
+		}
+	}
+	return out
 }
 
 // ExpandHome reads a leading ~ or ~/ as the home directory; ~user, and a

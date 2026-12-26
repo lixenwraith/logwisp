@@ -60,7 +60,7 @@ var shorts = map[string]struct {
 
 // switches are lw's own options that take no value and are no setting, so no
 // file or environment variable turns one on
-var switches = []string{"check", "dump", "version", "schema", "tui"}
+var switches = []string{"check", "allow-missing", "dump", "version", "schema", "tui"}
 
 // usageError is a command-line mistake: exit status 2 rather than 1
 type usageError string
@@ -273,6 +273,9 @@ func parseCommandLine(argv []string) (inv invocation, err error) {
 			}
 			inv.load.Overrides = append(inv.load.Overrides, arg)
 		}
+	}
+	if inv.on["allow-missing"] && !inv.on["check"] {
+		err = cmp.Or(err, errors.New("--allow-missing goes with --check"))
 	}
 	return inv, err
 }
