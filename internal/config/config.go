@@ -249,6 +249,7 @@ type TCPChainSinkOptions struct {
 	Host              string       `toml:"host" lw:"required,hint=host" help:"host of the tcp_chain source"`
 	Port              int64        `toml:"port" lw:"required,min=1,max=65535" help:"port of the tcp_chain source"`
 	BufferSize        int64        `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
+	OnFull            string       `toml:"on_full" default:"drop" lw:"enum=drop|wait" help:"what a full queue does: drop entries, or wait, so that the pipeline reads its files later"`
 	DialTimeoutMS     int64        `toml:"dial_timeout_ms" default:"5000" lw:"min=1" help:"milliseconds to connect"`
 	WriteTimeoutMS    int64        `toml:"write_timeout_ms" default:"5000" lw:"min=1" help:"milliseconds a write may take"`
 	BackoffMinMS      int64        `toml:"backoff_min_ms" default:"500" lw:"min=1" help:"first wait before reconnecting"`
@@ -265,6 +266,7 @@ type HTTPChainSinkOptions struct {
 	Port             int64        `toml:"port" lw:"required,min=1,max=65535" help:"port of the http_chain source"`
 	IngestPath       string       `toml:"ingest_path" default:"/ingest" lw:"hint=path" help:"path batches are posted to"`
 	BufferSize       int64        `toml:"buffer_size" default:"1000" lw:"min=1,max=1048576" help:"entries queued"`
+	OnFull           string       `toml:"on_full" default:"drop" lw:"enum=drop|wait" help:"what a full queue does: drop entries, or wait, so that the pipeline reads its files later"`
 	MaxBatchCount    int64        `toml:"max_batch_count" default:"100" lw:"min=1" help:"entries in a batch"`
 	MaxBatchBytes    int64        `toml:"max_batch_bytes" default:"1048576" lw:"min=1" help:"bytes in a batch"`
 	FlushIntervalMS  int64        `toml:"flush_interval_ms" default:"1000" lw:"min=1" help:"milliseconds before a partial batch is sent"`

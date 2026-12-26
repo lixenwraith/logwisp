@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,74 @@ func TestRecordsTheWriterLosesAreCounted(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "out.log")); len(got) > 0 {
 		t.Fatalf("a full disk took %d bytes", len(got))
+	}
+}
+
+// An entry whose source asks is delivered once the file has it, not before. One
+// the disk refuses is held, those after it behind it, and written once there is
+// room; a peer that waits is told at once, and what Stop finds held is lost.
+func TestAnEntryIsDeliveredOnceTheFileHasIt(t *testing.T) {
+	const nowhere = "1000000000000000" // no disk has that much free
+	dir := t.TempDir()
+	fs := newSink(t, dir, map[string]any{})
+	type answer struct {
+		name             string
+		delivered, there bool // whether the file had it by then
+	}
+	answers := make(chan answer, 10)
+	put := func(urgent bool, name string) {
+		r := core.NewReceipt(new(core.Run), 1, func(delivered bool) {
+			data, _ := os.ReadFile(filepath.Join(dir, "out.log"))
+			answers <- answer{name, delivered, bytes.Contains(data, []byte(name+"\n"))}
+		})
+		r.Urgent = urgent
+		fs.Input().Put(nil, core.TransportEvent{Payload: []byte(name + "\n"), Entry: core.LogEntry{Receipt: r}})
+	}
+	want := func(name string, delivered bool) {
+		t.Helper()
+		select {
+		case got := <-answers:
+			if got != (answer{name, delivered, delivered}) {
+				t.Fatalf("answered %+v, want %s %v", got, name, delivered)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no answer for %s", name)
+		}
+	}
+	free := func(kb string) {
+		t.Helper()
+		if err := fs.writer.ApplyConfigString("min_disk_free_kb="+kb, "disk_check_interval_ms=100", "enable_adaptive_interval=false"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(150 * time.Millisecond) // the writer looks again
+	}
+	if err := fs.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fs.Input().Put(nil, core.TransportEvent{Payload: []byte("unasked\n")})
+	put(false, "a")
+	want("a", true)
+	free(nowhere)
+	put(false, "b")
+	put(true, "peer1")
+	put(false, "c")
+	time.Sleep(2 * retryInterval)
+	free("0")
+	got := []answer{<-answers, <-answers, <-answers} // peer1 at once where it came with b, else past it
+	slices.SortFunc(got, func(a, b answer) int { return strings.Compare(a.name, b.name) })
+	if got[0] != (answer{"b", true, true}) || got[1] != (answer{"c", true, true}) || got[2].delivered != got[2].there {
+		t.Fatalf("held, and a peer behind it: answered %+v", got)
+	}
+	free(nowhere)
+	put(true, "peer2")
+	want("peer2", false)
+	put(false, "cut")
+	time.Sleep(retryInterval / 2)
+	fs.Stop()
+	want("cut", false)
+	data, _ := os.ReadFile(filepath.Join(dir, "out.log"))
+	if text := strings.Replace(string(data), "peer1\n", "", 1); text != "unasked\na\nb\nc\n" {
+		t.Fatalf("the file holds %q", data)
 	}
 }
 

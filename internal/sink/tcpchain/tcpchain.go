@@ -165,6 +165,9 @@ func (t *TCPChainSink) Capabilities() []core.Capability {
 	if t.auth.Enabled() {
 		caps = append(caps, core.CapAuth) // pins the server, or logs in under scram
 	}
+	if t.config.OnFull == "wait" {
+		caps = append(caps, core.CapBackpressure)
+	}
 	return caps
 }
 
