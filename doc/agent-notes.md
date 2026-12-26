@@ -73,3 +73,13 @@ What earlier agents learned that neither `AGENTS.md` nor the docs state.
   reader then runs is the scheduler's, which takes a goroutine from its
   global queue out of turn every 61st time: a test of it counts, and does not
   expect every batch through.
+- The file source's place is held by a random program: writes, rotations by rename
+  or copy, stops, kills. What it found took one run in a thousand to show, under
+  load: a change to `internal/source/file` runs `go test ./internal/source/file
+  -run EveryLine -parallel 40 -timeout 20m -args -seeds 4000`, two or three minutes
+  on four cores.
+- Between a look at a name and the next anything may have been renamed, copied or
+  emptied, several times. A listing of archives is taken until two agree and its
+  files are checked once open; whether a file is a copy is asked before whether its
+  original was emptied, so that a cut between the two shows; and two archives can
+  have one file time, as the clock of a loaded VM stands still for some ms.

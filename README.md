@@ -31,6 +31,10 @@ streams, or downstream LogWisp nodes.
 - **Isolated sinks**: a stalled sink drops and counts its own events rather
   than stalling the pipeline or its sibling sinks; only the console sink
   waits on its reader, so a filter loses no line to a slow one
+- **Delivered, or sent again**: a `file` source with a `position_file` goes on
+  where each file was delivered, after a stop, a reload or a `kill -9`, and an
+  `http_chain` link says yes once the receiver has written the batch
+  ([what a chain promises](doc/chaining.md#delivery-semantics))
 - **Hot reload** via `SIGHUP`/`SIGUSR1` or a config file watch, with the new
   configuration validated before the old service is torn down; a watched edit
   of flows alone swaps them in place, connections and file positions kept

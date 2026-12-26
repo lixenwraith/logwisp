@@ -50,6 +50,10 @@ about in an issue first.
   `Admit`/`AuthorizeRequest`, dialers through `Greet`/`Prepare`; `Authorize`
   refuses under scram, so a plugin gated on it alone fails closed. Nil policies
   are valid: keep call sites branch-free.
+- A source that asks what becomes of its entries gives them a `core.Receipt`, and
+  whoever ends an entry's way settles it, once for each sink: a path that filters,
+  drops or hands on an entry without settling it leaves the source waiting. A sink
+  that declares `core.CapConfirm` settles its own, and says delivered only what is.
 - A plugin starts goroutines in `Start`, never in its constructor (the SCRAM
   server too: `Policy.Start`/`Close`): a rejected reload discards constructed
   plugins without calling `Stop`. Reload is the only rotation path for

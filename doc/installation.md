@@ -7,7 +7,8 @@
 - To build: Go 1.27.4 or newer (FreeBSD: the `go127` package), and GNU make
   or BSD make
 - For `make e2e`: bash 5+, coreutils, curl, openssl, go (the proxy and acl
-  tests build helpers) and nc (acl). Optional, else those checks SKIP:
+  tests build helpers), nc (acl) and prlimit (delivery). Optional, else those
+  checks SKIP:
   script(1) and setsid(1) (`preset-test.sh`'s terminal checks), node with
   playwright and the Chromium builds `playwright install chromium` fetches
   (browser checks), an IPv6 loopback (`ipv6-test.sh`), docker as root with the
@@ -478,8 +479,8 @@ failure fails the target.
   - without flags: start the daemons, print a guide of the ports and one-line
     commands (where the guide says so, run `. test/run-X/env` first for `$LW`,
     `$CA` and the token helper), and wait for Ctrl-C. `acl-test.sh`,
-    `passthrough-test.sh`, `pipe-test.sh` and `preset-test.sh` are one-shot:
-    either mode runs the checks and exits.
+    `delivery-test.sh`, `passthrough-test.sh`, `pipe-test.sh` and
+    `preset-test.sh` are one-shot: either mode runs the checks and exits.
   - `--auto`: run the checks and tear down; `--keep` leaves the daemons up
     after a pass
   - `--follow`: show only WARN, ERROR and key events from the daemons
@@ -500,6 +501,7 @@ failure fails the target.
 15871-15879  deploy-test.sh                          test/run-deploy/
 15881-15889  acl-test.sh                             test/run/acl/
 15890-15898  preset-test.sh                          test/run/preset/
+15901-15907  delivery-test.sh                        test/run/delivery/
 ```
 
 - `chain-test.sh`: two edges into a relay, one pipeline per chain transport
@@ -526,6 +528,11 @@ failure fails the target.
   127.0.0.14 when installed) or an L7 proxy's `X-Forwarded-For`, with
   per-client connection caps, request rates and login throttling; skips
   (exit 77) where 127.0.0.2 cannot be bound
+- `delivery-test.sh`: an `http_chain` link that loses no line: a receiver without
+  room, a burst past a full queue, a stop and a reload while the receiver is down,
+  a refused token, files that are not there yet; then a minute of 200 numbered
+  lines a second, rotated as they are written, both ends killed in turns and the
+  receiver's disk full for ten seconds: it says how many came twice
 - `preset-test.sh`: colors, presets, `--dump`, `lw tls`, listeners that make
   their certificate, the serve preset's viewer, network sinks delivering a
   finite input whole, a SCRAM pipe whose password is on no disk; the

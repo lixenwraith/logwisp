@@ -100,13 +100,16 @@ console source continues where the old one stopped, and no line is read twice.
 Plan reloads on a busy relay as you would a restart: a listener on a new
 address that fails to bind does so after the old service stopped, and lw
 starts the previous configuration again, rebuilt, its clients disconnected
-and its files read again per `from` ([Hot Reload](configuration.md#hot-reload)).
+and its files read again per `from`, or on from their `position_file`
+([Hot Reload](configuration.md#hot-reload)).
 
 ### Checking a configuration
 
 Before a reload, run `lw --check -c FILE` on the edited file: a failed reload
 keeps the running service, and `--check` says why without touching it
-([CLI](cli.md#usage-patterns)).
+([CLI](cli.md#usage-patterns)). Where the certificates and secrets it names are
+not, as in the repository a configuration is kept in, `--allow-missing` lists
+them and passes.
 
 ## Monitoring
 
@@ -189,9 +192,10 @@ Each counter, where it is reported, and what a rise means:
   often by intent; `total_filtered` (flow and pipeline) is the filters' share.
   Both go on across a flow swapped in place, while each filter's own counters
   start over
-- `total_dropped_by_sink` (pipeline): a sink's input queue is full; the
-  console, null, http and tcp sinks wait instead, so theirs count only when
-  shutdown cuts the wait.
+- `total_dropped_by_sink` (pipeline): a sink's input queue is full, which lw's
+  log says too, one WARN a minute with the count; the
+  console, null, http and tcp sinks wait instead, a chain sink with
+  `on_full = "wait"` too, so theirs count only when shutdown cuts the wait.
   Each sink in the pipeline's `sinks` reports its share as `dropped_entries`,
   the status reporter logs it on the sink's line, and `lw --tui` shows it on
   the sink's node
@@ -206,12 +210,13 @@ Each counter, where it is reported, and what a rise means:
   skipped
 - `reconnects` (`tcp_chain` sink): an unstable link or a flapping downstream
 - `dropped_batches` (`http_chain` sink): downstream is rejecting batches
-  permanently
+  permanently, or was down when lw stopped, and no source sends them again
 - `request_errors` (`http_chain` sink): failed posts, each retried under
   backoff unless refused for good
 - `rejected_requests` (`http_chain` source): batches refused for auth,
-  protocol version or node binding, or a body over `max_body_bytes`, holding
-  a line over 1 MiB, or cut short
+  protocol version or node binding, a body over `max_body_bytes`, holding
+  a line over 1 MiB, or cut short; or with a `503`, which their sender repeats,
+  for want of room or because a sink did not write them
 - `synthesized` (chain sinks): events reach the sink without structure
 - `acl_denied`, `acl_limited` (a listener whose `acl` block sets a rule or
   limit; the `http` status always): connections or requests the address
@@ -255,7 +260,9 @@ the filter stage logs several lines per entry evaluated.
   outran its queue; raise `buffer_size`. The file source reads what a file
   gained since its last look, every 100 ms, as one burst, so a `file`,
   `tcp_chain` or `http_chain` sink fed N lines a second from one needs a
-  `buffer_size` of N/10 at least
+  `buffer_size` of N/10 at least. Where files are the only source, have a chain
+  sink wait (`on_full = "wait"`), or keep their places (`position_file`), which
+  makes any sink wait: no burst outruns either
 - `dropped_writes` on a network sink:
   - a client slower than the sustained rate: drops are intended
   - a burst above `client_buffer_size`, lost even to a fast reader: keep
@@ -303,7 +310,7 @@ anything being produced?), flow `total_dropped` (filters or rate limit?),
 pipeline `total_dropped_by_sink` and each sink's `dropped_entries` (which
 sink backed up?), sink `total_processed`.
 
-**A pipeline stalls behind a console sink**
+**A pipeline stalls behind a sink**
 
 A console sink never drops while its pipeline runs: when its output is slow
 (a paused terminal, a full pipe, a stalled log collector) its pipeline waits,
@@ -314,13 +321,19 @@ stdout may stall, give it a `file` sink instead. A stop or reload waits on the
 output 2 s, then drops the sink's queue with a WARN. A closed stdout pipe ends
 lw with `SIGPIPE`.
 
+So does a chain sink with `on_full = "wait"`, and, for a `file` source with a
+`position_file` or an `http_chain` source, any sink that cannot deliver: that is
+what they are for. The log says which: `Chain batch delivery failed` on a chain
+sink, `File sink's writer failed` on a `file` sink.
+
 **File source reads nothing**
 
 - A watcher seeks to end-of-file when its file is first found, at start or by
   a later scan, so a new file's lines written before that scan are not read.
   Positions are in memory, so a restart, or a reload that rebuilds, re-seeks
   to end, and anything written meanwhile is lost. `from = "start"` reads each
-  file whole instead, and replays it on every restart and rebuild.
+  file whole instead, and replays it on every restart and rebuild. A
+  `position_file` does neither ([Sources](sources.md#keeping-the-place)).
 - `pattern` is a filename glob with `*` and `?` only, and matching is not
   recursive.
 - `check_interval_ms` governs how quickly a *new file* is noticed; tailing an
@@ -399,14 +412,16 @@ than masking parts of them. See [Filters](filters.md#common-recipes).
 
 **Backup**
 
-Configuration files and TLS material are the only durable state worth backing
-up. LogWisp keeps no persistent runtime state: file read positions live in
-memory, connections are re-established on restart, and in-flight entries are
-lost.
+Configuration files and TLS material are what is worth backing up. The one
+runtime state on disk is a `file` source's `position_file`: it belongs to the
+files it was made beside, and without it the next start is a first one. All else
+is in memory: connections are made anew, and an entry in flight is lost unless
+its source sends it again.
 
 **Redundancy**
 
-Because there is no persistence, availability comes from topology, not from
-LogWisp itself. Give each edge two chain sinks pointing at two relays if you
-need to survive a relay outage, and accept that this duplicates entries
-downstream.
+An edge whose `file` source keeps its places rides out an outage of its relay: the
+files hold what the relay has not got ([Chaining](chaining.md#delivery-semantics)).
+To keep entries flowing during one, give each edge two chain sinks pointing at two
+relays, each in a pipeline of its own, as one that is down would stall the other,
+and accept that this duplicates entries downstream.
