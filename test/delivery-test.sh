@@ -38,7 +38,7 @@ down() { # NAME [SIGNAL]
 }
 
 # receiver FILE NAME PORT [FILE_SINK_LINES]: a pipeline that writes what peers
-# send it to NAME/out/out.log, as it came
+# send it to NAME/out/out.log, as it came, and answers them once it has
 receiver() {
 	mkdir -p "$RUN/$2/out"
 	cat >>"$CONF/$1.toml" <<X
@@ -52,6 +52,7 @@ type = "http_chain"
 [pipelines.plugin_sources.config]
 host = "127.0.0.1"
 port = $3
+confirm = true
 [pipelines.plugin_sources.config.tls]
 enabled = true
 cert_file = "$PKI/receiver.crt"
@@ -283,8 +284,12 @@ for second in 4 12; do
 	again soak_recv 1
 done
 at 20
-full=$(($(stat -c %s "$RUN/soak/out/out.log") + 100)) # in the middle of a line, most likely
-prlimit --pid "${PID[soak_recv]}" --fsize=$full: || abort "cannot limit the receiver's files" soak_recv
+# Twice: a batch written between the look and the limit is past the first, which
+# then lets nothing more in, so the second is just over what is there
+for _ in 1 2; do
+	full=$(($(stat -c %s "$RUN/soak/out/out.log") + 100)) # in the middle of a line, most likely
+	prlimit --pid "${PID[soak_recv]}" --fsize=$full: || abort "cannot limit the receiver's files" soak_recv
+done
 at 25
 again soak_send 0.3
 at 30
@@ -304,7 +309,7 @@ wait_until 30 grep -q "^line $(printf %06d $SOAK) " "$RUN/soak/out/out.log"
 read -r missing twice disorder cut <<<"$(audit soak $SOAK)"
 archives=$(ls "$RUN/soak/in" | grep -c 'app.log\.')
 info "$SOAK lines in $archives rotations, $kills kills"
-check "the full disk took no line for ten seconds, and the sender was told so $((refused)) times" $((size <= full && refused >= 2))
+check "the full disk took no line for ten seconds ($size bytes, $full the most), and the sender was told so $((refused)) times" $((size <= full && refused >= 2))
 check "every number arrives: $missing missing" $((missing == 0))
 check "in order, passing over the numbers seen already: $disorder out of it, $cut lines cut" $((disorder == 0 && cut == 0))
 info "$twice of $SOAK came more than once: what was in flight at the kills"
