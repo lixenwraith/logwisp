@@ -133,7 +133,9 @@ are not counted); `0` means unlimited.
 
 The `http_chain` source has no connection cap; it bounds work with
 `max_body_bytes`, 64 times that for the bodies it reads at once, and
-`read_timeout_ms` instead.
+`read_timeout_ms` instead. One that confirms holds a request up to
+`confirm_timeout_ms` longer, without its body: where peers are not trusted,
+cap what each may hold open (`acl.max_connections_per_client`).
 
 Per client, the `acl` block caps connections on every listener and requests
 on the HTTP ones ([Security](security.md#per-client-limits)), and SCRAM logins

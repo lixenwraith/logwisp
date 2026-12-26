@@ -19,11 +19,12 @@ full queue`, one a minute at most with how many since the last. Events are
 offered a batch at a time, 256 at most: a queue under its `buffer_size` takes a
 batch whole, and a full one none of it.
 
-Two things make dispatch wait for these too: `on_full = "wait"` on a chain sink,
-and an entry whose source asks what became of it, the `file` source's with a
-`position_file` and the `http_chain` source's where the pipeline has a `file` or
-`http_chain` sink. Those two sinks answer it once the entry is written or
-delivered: [Chaining](chaining.md#delivery-semantics).
+`on_full = "wait"` on a `file` or chain sink makes dispatch wait for it too.
+Nothing else does: an entry whose source asks what became of it, a `file`
+source's with a `position_file` or an `http_chain` source's with `confirm`, is
+dropped at a full queue as any other, counted, and done with. The `file` and
+`http_chain` sinks answer for one they take once it is written or delivered:
+[Chaining](chaining.md#delivery-semantics).
 
 The `console`, `file`, `http`, `tcp` and `tcp_chain` sinks write what is
 queued at once: whole entries, up to 4 KiB a write (a longer entry goes alone),
@@ -155,6 +156,10 @@ Options, each as type and default:
   refused by the disk, or deleted with a file it took past `max_total_size_mb`
   alone, counts in `dropped_records`, and `total_processed` still counts its
   entries. At most `1048576`.
+- `on_full` (string, `drop`): what a full queue does: `drop` the entries,
+  counted, or `wait`, and with it the whole pipeline. A sink that waits has
+  every entry in the file before it takes the next, and hands the writer none
+  to drop.
 - `flush_interval_ms` (int, `100`): forced flush interval: the file is synced
   to disk at most this often, and only when written since; an idle sink makes
   no fsync calls.
@@ -163,11 +168,14 @@ The sink drives an internal writer configured for raw output with timestamps and
 levels disabled, so what lands on disk is exactly the formatted payload. On stop
 it writes what is queued before closing the file.
 
-Entries whose source asks after them are written up to 32 KiB at a time, and
-delivered once the file has them: whole, or not at all, so that they can be
-written again. While the disk refuses them the sink holds a `file` source's and
-tries every 250 ms, the disk looked at anew each time; an `http_chain` source is
-told at once, and its sender sends them again. Neither counts as dropped.
+Entries whose source asks after them, and every entry of a sink that waits,
+are written up to 32 KiB at a time, and delivered once the file has them: whole,
+or not at all, so that they can be written again. While the disk refuses them
+the sink holds them and tries every 250 ms, the disk looked at anew each time,
+and its queue fills behind them: `on_full`. An `http_chain` source that confirms
+is told instead, at once and until the next try, and its sender sends them
+again. Neither counts as dropped. A write that failed partway is cut off the
+file again: whoever follows the file may see it shorten by those lines.
 
 What the writer fails at, a rotation or a disk short of `min_disk_free_mb`, is a
 WARN `File sink's writer failed` in lw's log, the first in a minute. A rotation
@@ -462,10 +470,10 @@ Options, each as type and default:
 - `port` (int, **required**): downstream port.
 - `node` (string, `os.Hostname()`): origin label stamped on first-hop entries.
 - `buffer_size` (int, `1000`): sink input queue depth.
-- `on_full` (string, `drop`): what a full queue does to the entries no source
-  asks after: `drop` them, or `wait`, and with it the whole pipeline, its other
-  sinks included, whose files are read later: they are then the queue. A `random`
-  source drops at itself then.
+- `on_full` (string, `drop`): what a full queue does: `drop` the entries,
+  counted, or `wait`, and with it the whole pipeline, its other sinks included.
+  A source that can reads later then: a `file` source its files, which are the
+  queue. A `random` source drops at itself.
 - `dial_timeout_ms` (int, `5000`): TCP connect timeout.
 - `write_timeout_ms` (int, `5000`): per-write deadline.
 - `backoff_min_ms` (int, `500`): reconnect backoff floor.
@@ -560,7 +568,7 @@ Options, each as type and default:
 - `max_batch_bytes` (int, `1048576`): flush after this many bytes (1 MiB).
 - `flush_interval_ms` (int, `1000`): flush after this long.
 - `request_timeout_ms` (int, `10000`): covers dial, write, and response, which
-  waits up to the source's `confirm_timeout_ms`.
+  a source that confirms holds up to its `confirm_timeout_ms`.
 - `backoff_min_ms` (int, `500`): retry backoff floor.
 - `backoff_max_ms` (int, `30000`): retry backoff ceiling; below
   `backoff_min_ms` it is `30000`.
@@ -568,10 +576,14 @@ Options, each as type and default:
 **Behaviour**
 
 - Delivery: [Chaining](chaining.md#delivery-semantics); a retry logs WARN, a
-  dropped batch ERROR. Entries that an `http_chain` source took in go without
-  waiting for a fuller batch, and at a first failure back to their sender. An
-  entry whose line would pass the sources' 1 MiB cap is dropped and counted in
-  `oversized`: sent, it would cost its whole batch.
+  dropped batch ERROR. A batch is held and tried again until it is answered,
+  the queue filling behind it (`on_full`); one refused for good is dropped,
+  whoever asks after it. Entries that a confirming `http_chain` source took in
+  go alone, without waiting for a fuller batch, for as long as their sender
+  waits, and at a first failure back to it; those that come within the backoff
+  of such a failure go back unsent. An entry whose line would pass the sources'
+  1 MiB cap is dropped and counted in `oversized`: sent, it would cost its whole
+  batch.
 - Under `scram` the sink logs in at `POST /auth` whenever it holds no token and
   sends `Authorization: Bearer <token>`. A failed login is retried like a
   transport error, holding the batch. The token is renewed ahead of its expiry;

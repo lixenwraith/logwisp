@@ -55,9 +55,10 @@ Options, each as type and default:
 - `raw` (bool, `false`): never parse a line: the whole line is the message.
 - `from` (string, `end`): where a new watcher starts, `end` or `start` of the
   file.
-- `position_file` (string, none): a file that keeps how far each file was
-  delivered, for the next start to go on from: [below](#keeping-the-place).
-  One source each, in a directory not every user can write.
+- `position_file` (string, none): a file that keeps how far each file's lines
+  were delivered, or dropped at a full sink, for the next start to go on from:
+  [below](#keeping-the-place). One source each, in a directory not every user
+  can write.
 
 **Behaviour**
 
@@ -157,17 +158,20 @@ Options, each as type and default:
 With a `position_file` a source goes on where it was, after a stop, a reload or a
 `kill -9`: it reads what each file it knew held past the place, whatever the name
 a rotation gave that by now, then what came after it under the name, then the
-file there now. A place moves once the entries before it are delivered, by the
-sinks that can say ([Chaining](chaining.md#delivery-semantics)), so what was in
-flight comes again, and what a sink lost.
+file there now. A place moves once the entries before it are done with:
+delivered, by the sinks that can say
+([Chaining](chaining.md#delivery-semantics)), left out by the flow, or dropped
+at a full sink. So what was in flight at a stop comes again.
 
 - `from` is then for the files of the first start with this `directory` and
   `pattern` alone. One found later is new, and read from its start.
-- A sink that cannot take an entry, its receiver down or its disk full, is waited
-  for: reading stops, and the files are the queue. Keep them as long as an outage
-  may last: one deleted, compressed or moved out of the directory before it was
-  delivered is lost, with WARN `The file read before the start is gone` at the
-  next start, which goes on with those that came after it.
+- A sink that cannot take an entry, its receiver down or its disk full, holds
+  what it has and drops, counted, what its queue has no room for: the place
+  moves past that. With `on_full = "wait"` on the sink reading stops instead,
+  and the files are the queue. Keep them as long as an outage may last: one
+  deleted, compressed or moved out of the directory before it was delivered is
+  lost, with WARN `The file read before the start is gone` at the next start,
+  which goes on with those that came after it.
 - A file is known by its inode and the lines before the place, so neither another
   one under its name nor one that got its inode is taken for it.
 - The places are written when they move, every 100 ms at most: 4 KiB a file, in
@@ -390,7 +394,6 @@ ingest_path     = "/ingest"
 buffer_size     = 1000
 max_body_bytes  = 8388608
 read_timeout_ms = 30000
-confirm_timeout_ms = 5000
 trust_node      = true
 
 [pipelines.plugin_sources.config.tls]
@@ -416,12 +419,17 @@ Options, each as type and default:
   `#`, and `/auth` is reserved for the login.
 - `buffer_size` (int, `1000`): subscriber queue depth.
 - `max_body_bytes` (int, `8388608`): per-request body cap (8 MiB), and about
-  what a request holds in memory until it is answered.
+  what a request holds in memory until its entries are queued.
   The bodies held at once are bounded together at 64 times this, in
   bytes received: a batch past the bound gets `503`, which the sink retries.
 - `read_timeout_ms` (int, `30000`): full request read deadline.
-- `confirm_timeout_ms` (int, `5000`): how long a batch may wait until the `file`
-  and `http_chain` sinks of the pipeline have it; past it the batch gets `503`.
+- `confirm` (bool, `false`): answer a batch once the pipeline's `file` or
+  `http_chain` sink has it, and `503` when that lost it: its sender then sends
+  it again. Off, a batch is answered once it is queued. A pipeline whose
+  source confirms has one sink, which the load checks: sent again to several,
+  a batch would repeat in those that have it for as long as one does not.
+- `confirm_timeout_ms` (int, `5000`): with `confirm`, how long a batch may wait
+  for that sink; past it the batch gets `503`.
 - `acl` (table): as on `tcp_chain`, plus `requests_per_second_per_client`.
 
 **Behaviour**
@@ -447,15 +455,16 @@ Options, each as type and default:
   *line* inside an otherwise clean transfer is skipped and counted in
   `parse_errors`.
 - Success is `204 No Content` with `X-Logwisp-Accepted` set to the number of
-  entries decoded. In a pipeline with a `file` or `http_chain` sink it comes once
-  every one of those has the batch; without, once the pipeline has.
+  entries decoded. It comes once the pipeline's queue has the batch; with
+  `confirm`, once its `file` or `http_chain` sink has.
 - A batch gets `503`, which the sink retries, where the pipeline has no room for
-  it whole, and then publishes nothing; where one of those sinks cannot write
-  it, or not in time, and what is left of it goes no further; and where the source
-  stops, past its 2 s bound. Each is counted in `rejected_requests` and logged,
-  the first a minute, as `Batch refused: ` with the reason. A batch with more
-  entries than `buffer_size` goes in as room comes, or, without such a sink, as
-  it fits, the rest counted in `dropped_entries`.
+  it whole, at once, and then publishes nothing; with `confirm`, where the sink
+  cannot write it, or not in time, and what is left of it goes no further; and
+  where the source stops, past its 2 s bound. Each is counted in
+  `rejected_requests` and logged, the first a minute, as `Batch refused: ` with
+  the reason. A batch with more entries than `buffer_size` goes in as it fits,
+  the rest counted in `dropped_entries`, or, with `confirm`, as room comes. No
+  batch waits behind another's.
 - Sessions are cached per remote host + authenticated identity, and recreated
   after idle expiry: two identities sharing an address never share one.
   - The node label is the sender's to choose, so it is not in the key: a

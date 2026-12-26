@@ -144,9 +144,9 @@ node label or a transfer error, a line over 1 MiB included; `413` past
 `max_body_bytes`; `404` for another path; `405` for a non-`POST` method;
 `429` (with `Retry-After`) past `acl.requests_per_second_per_client`; `503`
 when the bodies held pass 64 times `max_body_bytes`, the pipeline cannot take the
-batch whole, a sink could not write it in time or the source is stopping, which
-the sink retries; `401` for a missing, invalid or expired token; `403` for a
-refused certificate or node label.
+batch whole, the source is stopping or, where it confirms, its sink could not
+write the batch in time, which the sink retries; `401` for a missing, invalid or
+expired token; `403` for a refused certificate or node label.
 
 Under `scram` the sink first logs in with two `POST /auth` requests, each
 `Content-Type: application/json` and carrying the same JSON as the TCP lines:
@@ -175,49 +175,54 @@ in at ingest. A line that does not decode is skipped and counted in
 
 ## Delivery Semantics
 
-A source can ask what became of the entries it brought: delivered, left out on
-purpose (a filter, a rate limit, a line too long to send), or lost. What that
-promises depends on both ends of a pipeline.
+By default a `file` or chain sink never holds its pipeline up: its queue is
+bounded, a full one drops, and what is dropped is counted, in
+`total_dropped_by_sink` and in a WARN a minute, `Entries dropped at a sink's full
+queue`; and a batch is answered once it is queued. Three settings change that,
+each on its own:
 
-- Sinks
-  - `file` says delivered once the file has the entry, `http_chain` at the
-    receiver's `2xx`. What they cannot deliver they hold and try again.
-  - The others cannot say: an entry counts as delivered when their queue takes
-    it.
-- Sources
-  - `file` with a [`position_file`](sources.md#keeping-the-place): how far each
-    file was delivered is kept on disk. After a stop, a reload or a `kill -9` it
-    goes on from there: no line is lost, and at most what was in flight comes
-    twice.
-  - `http_chain`: `204` once the sinks that can say have the whole batch, `503`
-    when one lost an entry of it, or does not have it within
-    `confirm_timeout_ms`; the sender then keeps the batch and sends it again. In
-    a pipeline whose sinks cannot say, `204` once its queue has the batch.
-  - `console`, `random` and `tcp_chain` do not ask, as they cannot send an entry
-    again.
+- `on_full = "wait"` on a `file`, `tcp_chain` or `http_chain` sink: a full queue
+  makes the pipeline wait, its other sinks included, and a source that can reads
+  later. A `file` source's files are then the queue.
+- `position_file` on a `file` source
+  ([Sources](sources.md#keeping-the-place)): how far each file's lines were
+  delivered, left out or dropped is kept on disk. After a stop, a reload or a
+  `kill -9` it goes on from there, and at most what was in flight comes twice.
+- `confirm` on an `http_chain` source: `204` once the pipeline's sink has the
+  whole batch, `503` when that lost an entry of it or does not have it within
+  `confirm_timeout_ms`; the sender then keeps the batch and sends it again.
+  Without it, `204` once the pipeline's queue has the batch. A pipeline whose
+  source confirms has one sink.
 
-An entry a source asks after is never dropped at a full sink: the pipeline waits
-for the slowest. Other entries are, unless a chain sink is told to wait
-(`on_full = "wait"`), for a pipeline whose sources can be read later: the file is
-then the queue. What is dropped is counted, in `total_dropped_by_sink` and in a
-WARN a minute, `Entries dropped at a sink's full queue`.
+What a sink can say of an entry it took:
+
+- `file` says delivered once the file has it, `http_chain` at the receiver's
+  `2xx`. What they cannot deliver yet they hold and try again, their queue
+  filling behind it.
+- The others cannot say: an entry counts as delivered when their queue takes it.
+
+Of the sources, `console`, `random` and `tcp_chain` do not ask, as they cannot
+send an entry again.
 
 The link itself:
 
 - `http_chain`: at least once per batch. The sink retries transport errors, `408`,
   `429`, `5xx` and, under `scram`, failed logins, with exponential backoff plus
   ±20 % jitter; after a refused token (`401`) and a login that succeeds it sends
-  the batch at once. Any other non-2xx drops the batch's entries that no source
-  asks after, counted in `dropped_batches`; it holds the others, with an ERROR.
+  the batch at once. Any other non-2xx drops the batch, counted in
+  `dropped_batches`, with an ERROR: the receiver would answer no later try
+  otherwise, and a batch held for it would hold every one behind it.
 - `tcp_chain`: at most once. Its protocol has no acknowledgement, so a sink holds
   a line until the socket accepts it, and what is in flight when a link breaks, or
-  queued when lw stops, is lost. Queued lines go out together, up to 4 KiB a write;
+  queued when lw stops, is lost; a link that breaks without a close loses what was
+  written since, with no error. Queued lines go out together, up to 4 KiB a write;
   after a failed write the next link starts at the first line the socket did not
   take whole. A source whose pipeline is full stops reading the link.
 
 So a chain that loses no line is a `file` source with a `position_file`, an
-`http_chain` link, and a pipeline of `file` sinks behind it;
-`test/delivery-test.sh` runs one for a minute, both ends killed in turns.
+`http_chain` sink that waits, a source that confirms, and a `file` sink behind
+it; `test/delivery-test.sh` runs one for a minute, both ends killed in turns.
+Where a link may break, send over `http_chain`.
 
 ### What a Chain Cannot Promise
 
@@ -225,19 +230,22 @@ So a chain that loses no line is a `file` source with a `position_file`, an
   it downstream. The order holds for a reader that passes over what it has seen.
 - **A power cut.** An acknowledged entry is in the receiver's file, which reaches
   the disk every `flush_interval_ms`: a crash of that host loses what came since.
-- **A fan-out without repeats.** While one sink of a receiving pipeline is down,
-  each `503` has the sender repeat the batch to the others too. Archive and
-  forward in two pipelines: a `file` sink, and a `file` source with a
-  `position_file` that follows its files.
+- **A confirmed fan-out.** Sent again to several sinks, a batch one of them lost
+  would repeat in the others for as long as it stays lost, so a source that
+  confirms takes one sink. Archive and forward in two pipelines: a `file` sink,
+  and a `file` source with a `position_file` that follows its files.
 - **What cannot be read again.** Standard input, and a file deleted, compressed or
   moved out of its directory before it was delivered; what a `copytruncate`
   rotation cuts off between its copy and its cut.
 - **An entry over 1 MiB encoded.** Sources refuse the line, so a chain sink leaves
   it out, counted in `oversized`.
+- **A batch its receiver refuses for good.** It is dropped where it was refused,
+  and counted there.
 
-On a relay with an `http_chain` sink the answer to the edge waits for the next
-hop's, so each hop's `confirm_timeout_ms` is best under the one before it, and
-under its senders' `request_timeout_ms`.
+On a relay that confirms into an `http_chain` sink the answer to the edge waits
+for the next hop's. The sink gives the next hop no longer than the edge is waited
+for, so set each hop's `confirm_timeout_ms` under its senders'
+`request_timeout_ms`, and over the next hop's own.
 
 ## Worked Example
 

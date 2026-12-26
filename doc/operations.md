@@ -194,7 +194,7 @@ Each counter, where it is reported, and what a rise means:
   start over
 - `total_dropped_by_sink` (pipeline): a sink's input queue is full, which lw's
   log says too, one WARN a minute with the count; the
-  console, null, http and tcp sinks wait instead, a chain sink with
+  console, null, http and tcp sinks wait instead, a `file` or chain sink with
   `on_full = "wait"` too, so theirs count only when shutdown cuts the wait.
   Each sink in the pipeline's `sinks` reports its share as `dropped_entries`,
   the status reporter logs it on the sink's line, and `lw --tui` shows it on
@@ -260,9 +260,8 @@ the filter stage logs several lines per entry evaluated.
   outran its queue; raise `buffer_size`. The file source reads what a file
   gained since its last look, every 100 ms, as one burst, so a `file`,
   `tcp_chain` or `http_chain` sink fed N lines a second from one needs a
-  `buffer_size` of N/10 at least. Where files are the only source, have a chain
-  sink wait (`on_full = "wait"`), or keep their places (`position_file`), which
-  makes any sink wait: no burst outruns either
+  `buffer_size` of N/10 at least. Where files are the only source, have the
+  sink wait (`on_full = "wait"`): no burst outruns that
 - `dropped_writes` on a network sink:
   - a client slower than the sustained rate: drops are intended
   - a burst above `client_buffer_size`, lost even to a fast reader: keep
@@ -321,10 +320,11 @@ stdout may stall, give it a `file` sink instead. A stop or reload waits on the
 output 2 s, then drops the sink's queue with a WARN. A closed stdout pipe ends
 lw with `SIGPIPE`.
 
-So does a chain sink with `on_full = "wait"`, and, for a `file` source with a
-`position_file` or an `http_chain` source, any sink that cannot deliver: that is
-what they are for. The log says which: `Chain batch delivery failed` on a chain
-sink, `File sink's writer failed` on a `file` sink.
+So does a `file` or chain sink with `on_full = "wait"` while it cannot deliver:
+that is what the setting is for, and nothing else waits. The log says which:
+`Chain batch delivery failed` on a chain sink, `File sink's writer failed` on a
+`file` sink. Without it such a sink holds what it has and drops what comes,
+counted, and its siblings go on.
 
 **File source reads nothing**
 

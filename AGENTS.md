@@ -54,6 +54,8 @@ about in an issue first.
   whoever ends an entry's way settles it, once for each sink: a path that filters,
   drops or hands on an entry without settling it leaves the source waiting. A sink
   that declares `core.CapConfirm` settles its own, and says delivered only what is.
+  Asking makes nothing wait: only `core.CapBackpressure` does, which a setting
+  turns on, and a wait for a peer ends at its receipt's `Until`.
 - A plugin starts goroutines in `Start`, never in its constructor (the SCRAM
   server too: `Policy.Start`/`Close`): a rejected reload discards constructed
   plugins without calling `Stop`. Reload is the only rotation path for
