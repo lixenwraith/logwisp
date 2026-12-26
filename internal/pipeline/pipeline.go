@@ -1,8 +1,8 @@
 // Package pipeline runs one pipeline: its sources through the flow to its
-// sinks, each plugin made by its type's registered factory. Sinks start before
-// the sources and stop after them, so entries in flight arrive; a full sink
-// drops its event, counted per sink, unless it declares core.CapBackpressure.
-// A tap copies what the flow decides to a viewer; SetFlow swaps the flow live.
+// sinks, which start before the sources and stop after them. A full sink drops
+// its events, counted for it, unless it declares core.CapBackpressure or their
+// source asks what became of them (core.Receipt): then dispatch waits. A tap
+// copies what the flow decides to a viewer; SetFlow swaps the flow live.
 package pipeline
 
 import (
@@ -64,7 +64,44 @@ type outlet struct {
 	id           string
 	sink         sink.Sink
 	backpressure bool          // it stalls dispatch rather than drop (core.CapBackpressure)
+	confirms     bool          // it settles its events' receipts (core.CapConfirm)
 	dropped      atomic.Uint64 // the events dispatch dropped for it
+
+	mu     sync.Mutex
+	untold uint64      // those of them no WARN has counted yet
+	due    *time.Timer // the next WARN's, nil while there is nothing to tell
+	told   time.Time   // when the last was written
+	logger *log.Logger
+}
+
+// drop counts n events dropped for the sink. A WARN a minute at most says how
+// many, a second after the first so that it counts a burst whole: together they
+// name every entry lost here.
+func (o *outlet) drop(n int) {
+	o.dropped.Add(uint64(n))
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.untold += uint64(n)
+	if o.due == nil {
+		o.due = time.AfterFunc(max(time.Second, time.Minute-time.Since(o.told)), o.tell)
+	}
+}
+
+// tell writes the WARN that is due, if one is
+func (o *outlet) tell() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.due == nil {
+		return
+	}
+	o.due.Stop()
+	o.logger.Warn("msg", "Entries dropped at a sink's full queue",
+		"component", "pipeline",
+		"sink", o.id,
+		"dropped", o.untold,
+		"dropped_in_all", o.dropped.Load(),
+		"hint", "raise its buffer_size, or have a chain sink wait: on_full = \"wait\"")
+	o.due, o.untold, o.told = nil, 0, time.Now()
 }
 
 func NewPipeline(
@@ -113,11 +150,12 @@ func NewPipeline(
 	return pipeline, nil
 }
 
-// warnUnlabelled reports, when built and at each flow swap, a pipeline whose
-// raw format writes chain peers' entries without the node they came from; the
-// chain sinks carry entries whole and lose nothing, the null sink writes none
+// warnUnlabelled reports, when built and at each flow swap, a pipeline that
+// writes chain peers' entries raw, without the node they came from, for want of
+// a format: one that asks for raw means it. The chain sinks carry entries whole
+// and lose nothing, the null sink writes none.
 func (p *Pipeline) warnUnlabelled() {
-	if f := p.Config.Flow; f != nil && f.Format != nil && f.Format.Type != "" && f.Format.Type != "raw" {
+	if f := p.Config.Flow; f != nil && f.Format != nil && f.Format.Type != "" {
 		return
 	}
 	peers := slices.ContainsFunc(p.Config.PluginSources, func(c config.PluginSourceConfig) bool {
@@ -131,7 +169,7 @@ func (p *Pipeline) warnUnlabelled() {
 	if peers && writes {
 		p.logger.Warn("msg", "Pipeline writes chain peers' entries in raw format, without the node each came from",
 			"pipeline", p.Config.Name,
-			"hint", "a txt or json format writes it, as node/source")
+			"hint", "a txt or json format writes it, as node/source; format type raw, set, is taken as meant")
 	}
 }
 
@@ -200,7 +238,7 @@ func (p *Pipeline) initializeComponents() error {
 				return p.part("sink", sinkCfg.ID, err) // the registry names the plugin
 			}
 
-			out := &outlet{id: sinkCfg.ID, sink: snk}
+			out := &outlet{id: sinkCfg.ID, sink: snk, logger: p.logger}
 			if err := p.initSinkCapabilities(out, sinkCfg); err != nil {
 				return p.part("sink", sinkCfg.ID, fmt.Errorf("failed to initiate capabilities for sink %s: %w", sinkCfg.ID, err))
 			}
@@ -272,6 +310,8 @@ func (p *Pipeline) initSinkCapabilities(out *outlet, cfg config.PluginSinkConfig
 		switch c {
 		case core.CapBackpressure:
 			out.backpressure = true
+		case core.CapConfirm:
+			out.confirms = true
 
 		case core.CapNetLimit:
 			continue
@@ -340,12 +380,18 @@ func (p *Pipeline) process(source string, q *core.Queue[core.LogEntry]) {
 		f, t := p.flow.Load(), p.tap.Load()
 		events = events[:0]
 		for _, entry := range entries {
+			if entry.Receipt.Lost() { // it comes again
+				entry.Receipt.Settle(1, false)
+				continue
+			}
 			event, stage, index := f.Process(entry, p.formats || t != nil)
 			if t != nil {
 				t.Offer(core.Tapped{Pipeline: p.Config.Name, Source: source, Stage: stage, Index: index, Event: event})
 			}
 			if stage == "" {
 				events = append(events, event)
+			} else {
+				entry.Receipt.Settle(1, true) // left out on purpose
 			}
 		}
 		p.dispatch(events)
@@ -401,20 +447,27 @@ func (p *Pipeline) SetFlow(cfg *config.FlowConfig, f *flow.Flow) {
 
 // dispatch offers the events to every sink. A full sink drops them, counted
 // for it alone, so it cannot stall its siblings, except a backpressure sink,
-// which is waited for until Stop: one with room still takes them then.
+// which is waited for until Stop: one with room still takes them then. Events
+// whose source asks after them wait at any sink: it can send them later, and a
+// drop would have it send them to the others again. A sink that cannot say what
+// became of them has done with them at the hand-over.
 func (p *Pipeline) dispatch(events []core.TransportEvent) {
 	if len(events) == 0 {
 		return
 	}
+	asked := core.Share(events, len(p.outlets))
 	for _, o := range p.outlets {
 		taken := false
-		if input := o.sink.Input(); o.backpressure {
+		if input := o.sink.Input(); o.backpressure || asked {
 			taken = input.Put(p.halt, events...)
 		} else {
 			taken = input.Offer(events...)
 		}
-		if !taken {
-			o.dropped.Add(uint64(len(events)))
+		if !taken && !asked {
+			o.drop(len(events))
+		}
+		if asked && !(taken && o.confirms) {
+			core.Settle(events, taken)
 		}
 	}
 }
@@ -448,7 +501,11 @@ func (p *Pipeline) Start() error {
 	// loop keeps ids beside their queues; map order differs between loops.
 	ids := make([]string, 0, len(p.Sources))
 	subscriptions := make([]*core.Queue[core.LogEntry], 0, len(p.Sources))
+	confirms := slices.ContainsFunc(p.outlets, func(o *outlet) bool { return o.confirms })
 	for id, src := range p.Sources {
+		if a, ok := src.(source.Asker); ok && confirms {
+			a.Ask()
+		}
 		ids, subscriptions = append(ids, id), append(subscriptions, src.Subscribe())
 	}
 	// The run loop first: a source failing to start leaves what those started
@@ -496,6 +553,14 @@ func (p *Pipeline) Stop() error {
 		}(s)
 	}
 	sinkWg.Wait()
+	for _, src := range p.Sources {
+		if k, ok := src.(source.Keeper); ok {
+			k.Keep()
+		}
+	}
+	for _, o := range p.outlets {
+		o.tell()
+	}
 	p.cancel()
 
 	p.logger.Info("msg", "Pipeline stopped", "pipeline", p.Config.Name)

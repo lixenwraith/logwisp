@@ -25,6 +25,20 @@ type Source interface {
 	GetStats() SourceStats
 }
 
+// Asker is a source whose peer can wait for what became of the entries it sent
+type Asker interface {
+	// Ask has the entries carry receipts: the pipeline calls it before Start
+	// when one of its sinks can say (core.CapConfirm)
+	Ask()
+}
+
+// Keeper is a source that keeps on disk how far its input was delivered
+type Keeper interface {
+	// Keep records the last of it: the pipeline calls it after Stop, once its
+	// sinks have stopped and settled every receipt
+	Keep()
+}
+
 // SourceStats contains statistics about a source
 type SourceStats struct {
 	ID             string
