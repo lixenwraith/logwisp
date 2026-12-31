@@ -66,8 +66,8 @@ var console16 = ui.Theme{
 func ansi(i uint8) ui.Style { return ui.Style{Fg: color.RGB{R: i}, Attr: terminal.AttrFg256} }
 
 // looks holds one look per color tier: 16 colors and none keep the
-// terminal's background. Levels in 16 colors are picked by hand, as the
-// quantizer turns the site's pastels grey; without color, bold and dim only
+// terminal's background. Levels in 16 colors are picked by hand among them,
+// and the terminal shows those as they are; without color, bold and dim only
 // add to the level's name.
 var looks = map[terminal.ColorMode]look{
 	terminal.ColorModeTrueColor: siteLook,
